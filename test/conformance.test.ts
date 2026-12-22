@@ -74,6 +74,8 @@ beforeAll(async () => {
     port: 0,
     idleTimeout: 0,
     async fetch(req) {
+      // Only POST /responses is scripted; e.g. GET /models (account warm-up) is "unknown".
+      if (req.method !== "POST" || !new URL(req.url).pathname.endsWith("/responses")) return new Response("not found", { status: 404 });
       const body = await req.json();
       mock.requests.push(body);
       const s = scenario(body);

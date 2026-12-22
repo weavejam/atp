@@ -11,6 +11,9 @@ pub struct Translated {
     /// alias -> original tool name
     pub tool_names: HashMap<String, String>,
     pub web_search: bool,
+    /// Identity of the client conversation (Claude Code session id when present); the account
+    /// pool keeps one session on one account so the upstream prompt cache stays warm.
+    pub session: String,
 }
 
 fn s<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
@@ -360,5 +363,5 @@ pub fn translate_request(cfg: &Config, req: &Value) -> Translated {
         }
     }
 
-    Translated { body: Value::Object(body), upstream_model, tool_names, web_search }
+    Translated { body: Value::Object(body), upstream_model, tool_names, web_search, session: seed }
 }

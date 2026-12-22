@@ -1,11 +1,14 @@
 use std::env;
 use std::path::PathBuf;
 
+use crate::store;
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub port: u16,
     pub host: String,
-    pub upstream: String,
+    /// COPILOT_HOST: forces one API base for every account (tests, special endpoints).
+    pub upstream_override: Option<String>,
     pub gh_user: String,
     pub static_token: String,
     pub integration_id: String,
@@ -17,46 +20,109 @@ pub struct Config {
     pub retries: u32,
     pub usage_log: Option<PathBuf>,
     pub debug_log: Option<PathBuf>,
+    /// (name, GitHub token) given with --github-token / ATP_GITHUB_TOKENS; replaces stored accounts.
+    pub github_tokens: Vec<(String, String)>,
+    /// --account: use only these stored accounts.
+    pub account_filter: Vec<String>,
+    /// Identifies a proxy configuration ("default", or a hash of its serve options).
+    pub instance: String,
+    pub models_overridden: bool,
+    /// Whether the port came from PORT / ATP_PORT / --port / config.json (else: instance default).
+    pub port_explicit: bool,
 }
 
+/// An environment variable; set-but-empty counts as unset (except where noted).
 fn var(name: &str) -> Option<String> {
-    env::var(name).ok()
-}
-
-fn home() -> PathBuf {
-    var("USERPROFILE").or_else(|| var("HOME")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+    env::var(name).ok().filter(|v| !v.is_empty())
 }
 
 impl Config {
-    pub fn from_env() -> Config {
+    /// Precedence: environment, then ~/.atp/config.json, then defaults.
+    pub fn load() -> Config {
+        let file = store::load_config_file();
+        let fstr = |k: &str| file.get(k).and_then(|v| v.as_str()).map(String::from);
+        let fnum = |k: &str| file.get(k).and_then(|v| v.as_u64());
+        let defaults = [("opus", "gpt-6.3-astra"), ("sonnet", "gpt-6.2-sol"), ("haiku", "gpt-5.4-nano")];
+        let file_models = file.get("models").and_then(|m| m.as_object());
         let models = match var("MODEL_MAP").and_then(|m| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&m).ok()) {
             Some(map) => map.into_iter().filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string()))).collect(),
-            None => vec![
-                ("opus".into(), var("MAP_OPUS").unwrap_or_else(|| "gpt-6.3-astra".into())),
-                ("sonnet".into(), var("MAP_SONNET").unwrap_or_else(|| "gpt-6.2-sol".into())),
-                ("haiku".into(), var("MAP_HAIKU").unwrap_or_else(|| "gpt-5.4-nano".into())),
-            ],
+            None => defaults
+                .iter()
+                .map(|(fam, def)| {
+                    let env_name = format!("MAP_{}", fam.to_uppercase());
+                    let v = var(&env_name).or_else(|| file_models.and_then(|m| m.get(*fam)).and_then(|v| v.as_str()).map(String::from)).unwrap_or_else(|| def.to_string());
+                    (fam.to_string(), v)
+                })
+                .collect(),
         };
-        let path_or_default = |name: &str, default: Option<PathBuf>| match var(name) {
+        // Here set-but-empty means "disabled".
+        let path_or = |name: &str, default: Option<PathBuf>| match env::var(name).ok() {
             Some(s) if s.is_empty() => None,
             Some(s) => Some(PathBuf::from(s)),
             None => default,
         };
+        let explicit_port: Option<u16> = var("PORT").or_else(|| var("ATP_PORT")).and_then(|p| p.parse().ok()).or(fnum("port").map(|p| p as u16));
         Config {
-            port: var("PORT").and_then(|p| p.parse().ok()).unwrap_or(4142),
-            host: var("BIND").unwrap_or_else(|| "127.0.0.1".into()),
-            upstream: var("COPILOT_HOST").unwrap_or_else(|| "https://api.githubcopilot.com".into()).trim_end_matches('/').to_string(),
+            port: explicit_port.unwrap_or(4142),
+            port_explicit: explicit_port.is_some(),
+            models_overridden: var("MODEL_MAP").is_some(),
+            host: var("BIND").or_else(|| fstr("bind")).unwrap_or_else(|| "127.0.0.1".into()),
+            upstream_override: var("COPILOT_HOST").or_else(|| fstr("upstream")).map(|s| s.trim_end_matches('/').to_string()),
             gh_user: var("GH_USER").unwrap_or_default(),
             static_token: var("COPILOT_TOKEN").unwrap_or_default(),
             integration_id: var("COPILOT_INTEGRATION_ID").unwrap_or_else(|| "vscode-chat".into()),
             models,
-            extra_instructions: var("EXTRA_INSTRUCTIONS").unwrap_or_default(),
+            extra_instructions: var("EXTRA_INSTRUCTIONS").or_else(|| fstr("extra_instructions")).unwrap_or_default(),
             max_output_tokens: var("MAX_OUTPUT_TOKENS").and_then(|v| v.parse().ok()).unwrap_or(128_000),
             ping_ms: var("PING_MS").and_then(|v| v.parse().ok()).unwrap_or(10_000),
             retries: var("UPSTREAM_RETRIES").and_then(|v| v.parse().ok()).unwrap_or(3),
-            usage_log: path_or_default("USAGE_LOG", Some(home().join(".copilot-claude-bridge").join("usage.jsonl"))),
-            debug_log: path_or_default("DEBUG_LOG", None),
+            usage_log: path_or("USAGE_LOG", Some(store::path("usage.jsonl"))),
+            debug_log: path_or("DEBUG_LOG", None),
+            github_tokens: var("ATP_GITHUB_TOKENS").map(|v| parse_tokens(&v)).unwrap_or_default(),
+            account_filter: vec![],
+            instance: "default".into(),
         }
+    }
+
+    /// Recomputes the instance id from the options that change which accounts and models are used.
+    pub fn finalize_instance(&mut self) {
+        if self.github_tokens.is_empty() && self.account_filter.is_empty() && !self.models_overridden {
+            self.instance = "default".into();
+            return;
+        }
+        // Tokens enter the id only as hashes; the id itself is a hash again.
+        let mut parts: Vec<String> = self.github_tokens.iter().map(|(_, t)| format!("t:{}", crate::codec::short_hash(t, 16))).collect();
+        parts.extend(self.account_filter.iter().map(|a| format!("a:{a}")));
+        if self.models_overridden {
+            parts.extend(self.models.iter().map(|(k, v)| format!("m:{k}={v}")));
+        }
+        parts.sort();
+        self.instance = crate::codec::short_hash(&parts.join("|"), 10);
+    }
+
+    /// Applies `--map family=model` overrides.
+    pub fn override_models(&mut self, maps: &[String]) -> Result<(), String> {
+        for m in maps {
+            let (fam, model) = m.split_once('=').ok_or_else(|| format!("--map wants family=model, got {m}"))?;
+            match self.models.iter_mut().find(|(f, _)| f == fam) {
+                Some(slot) => slot.1 = model.to_string(),
+                None => self.models.push((fam.to_string(), model.to_string())),
+            }
+            self.models_overridden = true;
+        }
+        Ok(())
+    }
+
+    /// Default port of an instance: 4142 for the default one, else derived from its id.
+    pub fn instance_port(&self) -> u16 {
+        if self.instance == "default" {
+            return 4142;
+        }
+        4200 + (u64::from_str_radix(&self.instance[..6], 16).unwrap_or(0) % 600) as u16
+    }
+
+    pub fn upstream_label(&self) -> String {
+        self.upstream_override.clone().unwrap_or_else(|| "per-account Copilot API".into())
     }
 
     /// Strips a `[1m]`-style suffix and maps by family keyword; unknown ids pass through.
@@ -74,4 +140,17 @@ impl Config {
         }
         m
     }
+}
+
+/// "name:token,token2" -> [(name, token), ("token-2", token2)]; names default to token-<n>.
+pub fn parse_tokens(spec: &str) -> Vec<(String, String)> {
+    spec.split([',', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .enumerate()
+        .map(|(i, s)| match s.split_once(':') {
+            Some((n, t)) if !n.is_empty() && !t.is_empty() => (n.to_string(), t.to_string()),
+            _ => (format!("token-{}", i + 1), s.to_string()),
+        })
+        .collect()
 }
