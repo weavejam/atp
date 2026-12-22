@@ -1,0 +1,1 @@
+`textutils.py` is used by several CLI tools and users report wrong output from it. Each function's docstring is the specification. Find and fix every bug so all functions behave exactly as their docstrings say. Keep the public function signatures unchanged.

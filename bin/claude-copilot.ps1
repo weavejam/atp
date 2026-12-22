@@ -19,10 +19,17 @@ if (-not (Test-Bridge)) {
   $env:PORT = $port
   if ($env:COPILOT_GH_USER) { $env:GH_USER = $env:COPILOT_GH_USER }
   $log = Join-Path $stateDir 'bridge.log'
-  # `bun` on PATH may be an npm shim that Start-Process cannot run; ask bun for the real executable.
-  $bunExe = (& bun -e 'console.log(process.execPath)').Trim()
-  Start-Process -FilePath $bunExe -ArgumentList @('src/main.ts') -WorkingDirectory $repo -WindowStyle Hidden `
-    -RedirectStandardOutput $log -RedirectStandardError "$log.err" | Out-Null
+  # Prefer the Rust build (~10 MB RAM); fall back to the Bun implementation.
+  $rustExe = Join-Path $repo 'rust\target\release\copilot-claude-bridge.exe'
+  if (Test-Path $rustExe) {
+    $exe = $rustExe; $exeArgs = @()
+  } else {
+    # `bun` on PATH may be an npm shim that Start-Process cannot run; ask bun for the real executable.
+    $exe = (& bun -e 'console.log(process.execPath)').Trim(); $exeArgs = @('src/main.ts')
+  }
+  $startArgs = @{ FilePath = $exe; WorkingDirectory = $repo; WindowStyle = 'Hidden'; RedirectStandardOutput = $log; RedirectStandardError = "$log.err" }
+  if ($exeArgs.Count) { $startArgs.ArgumentList = $exeArgs }
+  Start-Process @startArgs | Out-Null
   for ($i = 0; $i -lt 50 -and -not (Test-Bridge); $i++) { Start-Sleep -Milliseconds 200 }
   if (-not (Test-Bridge)) { Write-Error "copilot-claude-bridge did not start; see $log.err" }
 }

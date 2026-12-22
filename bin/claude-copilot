@@ -16,7 +16,11 @@ export no_proxy="$NO_PROXY"
 healthy() { curl -fsS --noproxy '*' --max-time 2 "$base/health" >/dev/null 2>&1; }
 
 if ! healthy; then
-  (cd "$repo" && PORT="$port" GH_USER="${COPILOT_GH_USER:-}" nohup bun src/main.ts >"$state/bridge.log" 2>&1 &)
+  # Prefer the Rust build (~10 MB RAM); fall back to the Bun implementation.
+  exe="$repo/rust/target/release/copilot-claude-bridge"
+  [ -x "$exe.exe" ] && exe="$exe.exe"
+  if [ -x "$exe" ]; then cmd=("$exe"); else cmd=(bun src/main.ts); fi
+  (cd "$repo" && PORT="$port" GH_USER="${COPILOT_GH_USER:-}" nohup "${cmd[@]}" >"$state/bridge.log" 2>&1 &)
   for _ in $(seq 50); do healthy && break; sleep 0.2; done
   healthy || { echo "copilot-claude-bridge did not start; see $state/bridge.log" >&2; exit 1; }
 fi

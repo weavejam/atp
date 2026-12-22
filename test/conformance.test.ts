@@ -110,9 +110,14 @@ afterAll(() => { bridge?.kill(); upstream?.stop(true); });
 const post = (body: Json, path = "/v1/messages") =>
   fetch(base + path, { method: "POST", headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" }, body: JSON.stringify(body) }).then((r) => Object.assign(r, { json: (): Promise<Json> => Response.prototype.json.call(r) }));
 const user = (text: string) => [{ role: "user", content: text }];
+/** SSE events of a response. Comment-only frames (": ...") are legal SSE and ignored, as clients do. */
 async function events(res: Response) {
   const text = await res.text();
-  return text.split("\n\n").filter(Boolean).map((f) => JSON.parse(f.split("\ndata: ")[1]!));
+  return text
+    .split("\n\n")
+    .map((f) => f.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trimStart()).join("\n"))
+    .filter(Boolean)
+    .map((d) => JSON.parse(d));
 }
 const last = () => mock.requests.at(-1);
 

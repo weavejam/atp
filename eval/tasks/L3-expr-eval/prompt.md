@@ -1,0 +1,1 @@
+Implement `calc.py` as specified in its module docstring: a tokenizer, a recursive-descent (or precedence-climbing) parser and an evaluator with exact Python semantics and precise error positions. Use only the standard library and do not use eval/exec/compile/ast. Test it thoroughly, for example by comparing against Python on many generated expressions.
