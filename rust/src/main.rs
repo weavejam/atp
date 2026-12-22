@@ -360,8 +360,59 @@ fn spawn_background_server(cfg: &Config) -> Result<(), String> {
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+        // CreateProcess passes every inheritable handle to the child. If atp's own stdin/stdout/stderr
+        // are pipes (e.g. `atp claude -p ... | grep`), the long-lived server would keep them open and the
+        // reader would never see EOF. Make them non-inheritable just for this spawn.
+        let _guard = win::NoInheritStdio::new();
+        return cmd.spawn().map(|_| ()).map_err(|e| e.to_string());
     }
+    #[cfg(not(windows))]
     cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+mod win {
+    use std::ffi::c_void;
+    extern "system" {
+        fn GetStdHandle(n: u32) -> *mut c_void;
+        fn GetHandleInformation(h: *mut c_void, flags: *mut u32) -> i32;
+        fn SetHandleInformation(h: *mut c_void, mask: u32, flags: u32) -> i32;
+    }
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+    const STD_HANDLES: [u32; 3] = [-10i32 as u32, -11i32 as u32, -12i32 as u32];
+
+    /// Clears HANDLE_FLAG_INHERIT on the std handles; restores the previous flags on drop.
+    pub struct NoInheritStdio(Vec<(*mut c_void, u32)>);
+
+    impl NoInheritStdio {
+        pub fn new() -> Self {
+            let mut saved = vec![];
+            for id in STD_HANDLES {
+                unsafe {
+                    let h = GetStdHandle(id);
+                    if h.is_null() || h as isize == -1 {
+                        continue;
+                    }
+                    let mut flags = 0u32;
+                    if GetHandleInformation(h, &mut flags) != 0 {
+                        saved.push((h, flags & HANDLE_FLAG_INHERIT));
+                        SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+                    }
+                }
+            }
+            NoInheritStdio(saved)
+        }
+    }
+
+    impl Drop for NoInheritStdio {
+        fn drop(&mut self) {
+            for (h, flag) in &self.0 {
+                unsafe {
+                    SetHandleInformation(*h, HANDLE_FLAG_INHERIT, *flag);
+                }
+            }
+        }
+    }
 }
 
 fn claude_settings(cfg: &Config, no_proxy: &str) -> Value {

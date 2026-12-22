@@ -52,7 +52,7 @@ struct Health {
 
 pub struct Account {
     pub name: String,
-    pub login: String,
+    login: Mutex<String>,
     kind: Kind,
     github_token: String,
     cred: tokio::sync::Mutex<Option<Cred>>,
@@ -82,7 +82,7 @@ impl Account {
     pub fn new(name: &str, login: &str, kind: Kind, github_token: &str) -> Arc<Account> {
         Arc::new(Account {
             name: name.into(),
-            login: login.into(),
+            login: Mutex::new(login.into()),
             kind,
             github_token: github_token.into(),
             cred: tokio::sync::Mutex::new(None),
@@ -121,8 +121,8 @@ impl Account {
                     editor_headers: true,
                     refresh_at: Instant::now() + Duration::from_secs(t.refresh_in.saturating_sub(120).max(60)),
                 },
-                Err((401, e)) | Err((403, e)) => return Err(format!("token rejected by GitHub: {e}")),
-                // Exchange unavailable: the GitHub token itself also works as a bearer.
+                // Exchange refused or unavailable (e.g. a gh CLI token, which the exchange endpoint
+                // rejects): the GitHub token itself works as a bearer. A bad token fails at the API.
                 Err(_) => Cred { bearer: self.github_token.clone(), base: default_base, editor_headers: true, refresh_at: Instant::now() + Duration::from_secs(600) },
             },
         };
@@ -194,6 +194,20 @@ impl Account {
         }
     }
 
+    pub fn login(&self) -> String {
+        self.login.lock().unwrap().clone()
+    }
+
+    /// Fills in the GitHub login of accounts given only as a token (--github-token).
+    async fn resolve_login(&self, http: &reqwest::Client) {
+        if !self.login().is_empty() || self.kind != Kind::Stored {
+            return;
+        }
+        if let Ok(info) = github::account_info(http, &self.github_token).await {
+            *self.login.lock().unwrap() = info.login;
+        }
+    }
+
     pub fn note_success(&self) {
         let mut h = self.health.lock().unwrap();
         h.requests += 1;
@@ -209,7 +223,7 @@ impl Account {
             .map(|(fam, m)| (fam.clone(), if h.unsupported.contains(m) { json!(false) } else { h.models.as_ref().map_or(Value::Null, |s| json!(s.contains(m))) }))
             .collect();
         json!({
-            "name": self.name, "login": self.login,
+            "name": self.name, "login": self.login(),
             "kind": match &self.kind { Kind::Static => "static", Kind::GhCli(_) => "gh-cli", Kind::Stored => "stored" },
             "healthy": cooldown.is_none(), "cooldownSecs": cooldown, "inFlight": h.in_flight,
             "requests": h.requests, "failures": h.failures, "lastError": h.last_error,
@@ -258,9 +272,12 @@ impl Pool {
             let (cfg, http) = (cfg.clone(), http.clone());
             tokio::spawn(async move {
                 match tokio::time::timeout(Duration::from_secs(20), a.refresh_models(&cfg, &http)).await {
-                    Ok(Ok(n)) => eprintln!("  account {:<14} {:<22} {n} models", a.name, a.login),
-                    Ok(Err(e)) => eprintln!("  account {:<14} {:<22} not ready: {e}", a.name, a.login),
-                    Err(_) => eprintln!("  account {:<14} {:<22} not ready: timeout", a.name, a.login),
+                    Ok(Ok(n)) => {
+                        a.resolve_login(&http).await;
+                        eprintln!("  account {:<14} {:<22} {n} models", a.name, a.login());
+                    }
+                    Ok(Err(e)) => eprintln!("  account {:<14} {:<22} not ready: {e}", a.name, a.login()),
+                    Err(_) => eprintln!("  account {:<14} {:<22} not ready: timeout", a.name, a.login()),
                 }
             })
         }).collect();

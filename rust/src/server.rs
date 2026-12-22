@@ -205,6 +205,7 @@ struct Booking {
     app: Arc<App>,
     client_model: String,
     account: String,
+    session: String,
     started: Instant,
 }
 
@@ -212,8 +213,8 @@ impl Booking {
     fn book(&self, t: &Translator, error: Option<String>) {
         let ms = self.started.elapsed().as_millis() as u64;
         let model = t.seen_model.clone().unwrap_or_else(|| t.upstream_model.clone());
-        debug(&self.app, json!({ "kind": "done", "account": self.account, "upstreamModel": model, "stop": t.stop_reason, "reasoningItems": t.reasoning_items, "usage": t.usage.to_json(), "ms": ms, "error": error }));
-        let mut rec = json!({ "t": now_iso(), "clientModel": self.client_model, "upstreamModel": model, "account": self.account, "usage": t.usage.to_json(), "stop": t.stop_reason, "ms": ms });
+        debug(&self.app, json!({ "kind": "done", "account": self.account, "session": self.session, "upstreamModel": model, "stop": t.stop_reason, "reasoningItems": t.reasoning_items, "usage": t.usage.to_json(), "ms": ms, "error": error }));
+        let mut rec = json!({ "t": now_iso(), "clientModel": self.client_model, "upstreamModel": model, "account": self.account, "session": self.session, "usage": t.usage.to_json(), "stop": t.stop_reason, "ms": ms });
         if let Some(e) = error {
             rec["error"] = json!(e);
         }
@@ -255,7 +256,7 @@ async fn messages(app: Arc<App>, body: Bytes) -> Response<Body> {
     };
 
     let mut tr = Translator::new(&client_model, &t.upstream_model, t.tool_names, t.web_search);
-    let booking = Booking { app: app.clone(), client_model, account: lease.account.name.clone(), started };
+    let booking = Booking { app: app.clone(), client_model, account: lease.account.name.clone(), session: crate::codec::short_hash(&t.session, 12), started };
 
     if !stream {
         let mut events = vec![tr.start()];
