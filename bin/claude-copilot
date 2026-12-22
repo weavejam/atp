@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Runs Claude Code on GitHub Copilot models through copilot-claude-bridge.
+# Usage: claude-copilot [claude args...]
+# Env: BRIDGE_PORT (4142), COPILOT_GH_USER (gh account; default active), MAP_OPUS / MAP_SONNET / MAP_HAIKU
+set -euo pipefail
+repo="$(cd "$(dirname "$0")/.." && pwd)"
+port="${BRIDGE_PORT:-4142}"
+state="${HOME}/.copilot-claude-bridge"
+mkdir -p "$state"
+base="http://127.0.0.1:${port}"
+
+# Loopback must bypass any HTTP proxy, or Esc/abort never reaches the bridge.
+export NO_PROXY="127.0.0.1,localhost${NO_PROXY:+,$NO_PROXY}"
+export no_proxy="$NO_PROXY"
+
+healthy() { curl -fsS --noproxy '*' --max-time 2 "$base/health" >/dev/null 2>&1; }
+
+if ! healthy; then
+  (cd "$repo" && PORT="$port" GH_USER="${COPILOT_GH_USER:-}" nohup bun src/main.ts >"$state/bridge.log" 2>&1 &)
+  for _ in $(seq 50); do healthy && break; sleep 0.2; done
+  healthy || { echo "copilot-claude-bridge did not start; see $state/bridge.log" >&2; exit 1; }
+fi
+
+cat >"$state/claude-settings.json" <<EOF
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "$base",
+    "ANTHROPIC_AUTH_TOKEN": "copilot-bridge",
+    "ANTHROPIC_MODEL": "claude-opus-5-5[1m]",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-5-5[1m]",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-5-5[1m]",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-5-5",
+    "ENABLE_TOOL_SEARCH": "true",
+    "CLAUDE_CODE_ATTRIBUTION_HEADER": "0",
+    "NO_PROXY": "$NO_PROXY"
+  }
+}
+EOF
+
+exec claude --settings "$state/claude-settings.json" "$@"

@@ -74,7 +74,12 @@ async function handleMessages(req: Request): Promise<Response> {
   const started = Date.now();
   const payload: any = await req.json();
   const t = translateRequest(payload);
-  debug({ kind: "req", clientModel: payload.model, upstreamModel: t.upstreamModel, stream: !!payload.stream, items: t.body.input.length, tools: t.body.tools?.length ?? 0, effort: t.body.reasoning?.effort, webSearch: t.webSearch });
+  debug({
+    kind: "req", clientModel: payload.model, upstreamModel: t.upstreamModel, stream: !!payload.stream,
+    items: t.body.input.length, reasoningReplayed: t.body.input.filter((i: any) => i.type === "reasoning").length,
+    tools: t.body.tools?.length ?? 0, deferredOffered: (payload.tools ?? []).filter((x: any) => x.defer_loading).length,
+    effort: t.body.reasoning?.effort, webSearch: t.webSearch,
+  });
 
   // The client going away aborts the upstream request, so no more tokens are spent.
   const abort = new AbortController();
@@ -103,6 +108,7 @@ async function handleMessages(req: Request): Promise<Response> {
   const finish = () => {
     if (booked) return;
     booked = true;
+    debug({ kind: "done", upstreamModel: result.upstreamModel, stop: result.stopReason, reasoningItems: result.reasoningItems ?? 0, usage: result.usage, ms: Date.now() - started, error: result.error });
     recordUsage({ t: new Date().toISOString(), clientModel: payload.model, upstreamModel: result.upstreamModel, usage: result.usage, stop: result.stopReason, ms: Date.now() - started, error: result.error ?? (abort.signal.aborted ? "client aborted" : undefined) });
   };
 

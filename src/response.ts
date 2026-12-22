@@ -14,6 +14,8 @@ export interface StreamResult {
   stopReason: string;
   upstreamModel: string;
   error?: string;
+  /** Reasoning items handed to the client as signed thinking blocks. */
+  reasoningItems?: number;
 }
 
 export const sse = (event: string, data: unknown) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
@@ -64,7 +66,9 @@ export async function* translateStream(
   let sawToolUse = false;
   let stop = "end_turn";
   const citations: Json[] = [];
-  let pendingSearch: { id: string } | null = null;
+  // Search results are emitted once the answer is done, so titles can come from
+  // its url_citation annotations (Copilot's action.sources carry only URLs).
+  const pendingSearches: { id: string; sources: Json[] }[] = [];
 
   const start = (key: string, block: Json) => {
     const index = next++;
@@ -81,10 +85,12 @@ export async function* translateStream(
     }
   }
   function* searchResult(toolUseId: string, sources: Json[]) {
+    const titles = new Map<string, string>();
+    for (const c of citations) if (c.url && c.title) titles.set(c.url, c.title);
     const seen = new Set<string>();
-    const content = sources
+    const content = (sources.length ? sources : citations)
       .filter((s) => s?.url && !seen.has(s.url) && seen.add(s.url))
-      .map((s) => ({ type: "web_search_result", url: s.url, title: s.title ?? s.url, encrypted_content: "", page_age: null }));
+      .map((s) => ({ type: "web_search_result", url: s.url, title: s.title ?? titles.get(s.url) ?? s.url, encrypted_content: "", page_age: null }));
     const key = `wsr:${toolUseId}`;
     yield start(key, { type: "web_search_tool_result", tool_use_id: toolUseId, content });
     yield* close(key);
@@ -125,8 +131,10 @@ export async function* translateStream(
         if (item.type === "reasoning" && open.has(item.id)) {
           const summary = (item.summary ?? []).map((s: Json) => s.text ?? "").join("\n\n");
           if (summary && !streamedThinking.has(item.id)) yield delta(item.id, { type: "thinking_delta", thinking: summary });
-          if (item.encrypted_content)
+          if (item.encrypted_content) {
+            result.reasoningItems = (result.reasoningItems ?? 0) + 1;
             yield delta(item.id, { type: "signature_delta", signature: encodeSignature({ model: opts.upstreamModel, id: item.id, enc: item.encrypted_content }) });
+          }
           yield* close(item.id);
         } else if (item.type === "function_call") {
           if (!streamedArgs.has(item.id) && item.arguments) yield delta(item.id, { type: "input_json_delta", partial_json: item.arguments });
@@ -134,7 +142,7 @@ export async function* translateStream(
         } else if (item.type === "message") {
           for (const c of item.content ?? []) for (const a of c.annotations ?? []) if (a.type === "url_citation") citations.push(a);
           yield* close(item.id);
-          if (pendingSearch) { yield* searchResult(pendingSearch.id, citations); pendingSearch = null; }
+          while (pendingSearches.length) { const p = pendingSearches.shift()!; yield* searchResult(p.id, p.sources); }
         } else if (item.type === "web_search_call" && opts.webSearch) {
           const id = "srvtoolu_" + String(item.id ?? crypto.randomUUID()).replace(/[^a-zA-Z0-9]/g, "").slice(-24);
           const query = item.action?.query ?? item.action?.queries?.[0] ?? "";
@@ -142,9 +150,7 @@ export async function* translateStream(
           yield start(key, { type: "server_tool_use", id, name: "web_search", input: {} });
           yield delta(key, { type: "input_json_delta", partial_json: JSON.stringify({ query }) });
           yield* close(key);
-          const sources = item.action?.sources ?? [];
-          if (sources.length) yield* searchResult(id, sources);
-          else pendingSearch = { id };
+          pendingSearches.push({ id, sources: item.action?.sources ?? [] });
         }
         break;
       }
@@ -177,7 +183,7 @@ export async function* translateStream(
     }
   }
 
-  if (pendingSearch) yield* searchResult(pendingSearch.id, citations);
+  while (pendingSearches.length) { const p = pendingSearches.shift()!; yield* searchResult(p.id, p.sources); }
   for (const [, index] of open) yield sse("content_block_stop", { type: "content_block_stop", index });
   if (sawToolUse && stop === "end_turn") stop = "tool_use";
   result.stopReason = stop;

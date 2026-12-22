@@ -48,7 +48,7 @@ function scenario(body: Json): Json[] | Response | "slow" {
     case "websearch":
       return [
         { type: "response.output_item.added", item: { type: "web_search_call", id: "ws_1" } },
-        { type: "response.output_item.done", item: { type: "web_search_call", id: "ws_1", status: "completed", action: { type: "search", query: "bun latest", sources: [{ type: "url", url: "https://bun.com/blog", title: "Bun Blog" }] } } },
+        { type: "response.output_item.done", item: { type: "web_search_call", id: "ws_1", status: "completed", action: { type: "search", query: "bun latest", sources: [{ type: "url", url: "https://bun.com/blog" }] } } },
         ...msgItem("m1", "Bun 1.5 is latest.", [{ type: "url_citation", url: "https://bun.com/blog", title: "Bun Blog" }]),
         completed(),
       ];
@@ -230,10 +230,10 @@ describe("response translation", () => {
     const m: Json = await (await post({ model: "claude-opus-5-5", max_tokens: 500, tools: [{ type: "web_search_20250305", name: "web_search", max_uses: 8, allowed_domains: ["bun.com"] }], tool_choice: { type: "tool", name: "web_search" }, messages: user("SCENARIO:websearch") })).json();
     expect(last().tools).toEqual([{ type: "web_search", filters: { allowed_domains: ["bun.com"] } }]);
     expect(last().tool_choice).toBe("required");
-    expect(m.content.map((b: Json) => b.type)).toEqual(["server_tool_use", "web_search_tool_result", "text"]);
+    expect(m.content.map((b: Json) => b.type)).toEqual(["server_tool_use", "text", "web_search_tool_result"]);
     expect(m.content[0]).toMatchObject({ name: "web_search", input: { query: "bun latest" } });
-    expect(m.content[1].tool_use_id).toBe(m.content[0].id);
-    expect(m.content[1].content[0]).toMatchObject({ type: "web_search_result", url: "https://bun.com/blog", title: "Bun Blog" });
+    expect(m.content[2].tool_use_id).toBe(m.content[0].id);
+    expect(m.content[2].content[0]).toMatchObject({ type: "web_search_result", url: "https://bun.com/blog", title: "Bun Blog" }); // title from citation
   });
 
   test("incomplete -> max_tokens", async () => {
