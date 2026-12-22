@@ -23,7 +23,10 @@ const msgItem = (id: string, text: string, annotations: Json[] = []) => [
   { type: "response.output_item.done", item: { type: "message", id, content: [{ type: "output_text", text, annotations }] } },
 ];
 
-function scenario(body: Json): Json[] | Response | "slow" {
+const UTF8_TEXT = "你好，世界 🌍 naïve — ok";
+type Special = "slow" | "bytewise" | "truncated" | "hangopen";
+
+function scenario(body: Json): Json[] | Response | Special {
   const s = JSON.stringify(body.input);
   const tag = /SCENARIO:(\w+)/.exec(s)?.[1] ?? "text";
   const n = (mock.calls.get(tag) ?? 0) + 1;
@@ -59,7 +62,10 @@ function scenario(body: Json): Json[] | Response | "slow" {
     case "overflow":
       return Response.json({ error: { code: "context_length_exceeded", message: "This model's maximum context length is 272000 tokens. However, your messages resulted in 300123 tokens." } }, { status: 400 });
     case "slow":
-      return "slow";
+    case "bytewise":
+    case "truncated":
+    case "hangopen":
+      return tag;
     default:
       return [...msgItem("m1", "hello"), completed()];
   }
@@ -81,6 +87,22 @@ beforeAll(async () => {
       const s = scenario(body);
       if (s instanceof Response) return s;
       const enc = new TextEncoder();
+      const stream = (events: Json[], opts: { chunk?: number; holdOpenMs?: number; close?: boolean }) =>
+        new Response(new ReadableStream({
+          async start(c) {
+            const bytes = enc.encode(events.map(frame).join(""));
+            const size = opts.chunk ?? bytes.length;
+            for (let i = 0; i < bytes.length; i += size) c.enqueue(bytes.slice(i, i + size));
+            if (opts.holdOpenMs) await Bun.sleep(opts.holdOpenMs);
+            try { c.close(); } catch {}
+          },
+        }), { headers: { "content-type": "text/event-stream" } });
+      // Every multi-byte character split across network chunks.
+      if (s === "bytewise") return stream([...msgItem("m1", UTF8_TEXT), completed()], { chunk: 1 });
+      // The upstream body ends cleanly but without a terminal event.
+      if (s === "truncated") return stream(msgItem("m1", "half an ans"), {});
+      // Terminal event delivered, but the body stays open for a while.
+      if (s === "hangopen") return stream([...msgItem("m1", "done"), completed()], { holdOpenMs: 6000 });
       if (s === "slow") {
         return new Response(new ReadableStream({
           async start(c) {
@@ -246,6 +268,38 @@ describe("response translation", () => {
   test("incomplete -> max_tokens", async () => {
     const m: Json = await (await post({ model: "claude-opus-5-5", max_tokens: 5, messages: user("SCENARIO:incomplete") })).json();
     expect(m.stop_reason).toBe("max_tokens");
+  });
+});
+
+describe("stream integrity", () => {
+  test("UTF-8 split across network chunks arrives intact", async () => {
+    const m: Json = await (await post({ model: "claude-opus-5-5", max_tokens: 50, messages: user("SCENARIO:bytewise") })).json();
+    expect(m.content[0].text).toBe(UTF8_TEXT);
+    const ev = await events(await post({ model: "claude-opus-5-5", max_tokens: 50, stream: true, messages: user("SCENARIO:bytewise") }));
+    expect(ev.filter((e) => e.delta?.type === "text_delta").map((e) => e.delta.text).join("")).toBe(UTF8_TEXT);
+  });
+
+  test("upstream EOF before completion is an error, not end_turn", async () => {
+    const res = await post({ model: "claude-opus-5-5", max_tokens: 50, messages: user("SCENARIO:truncated") });
+    expect(res.status).toBe(502);
+    const ev = await events(await post({ model: "claude-opus-5-5", max_tokens: 50, stream: true, messages: user("SCENARIO:truncated") }));
+    expect(ev.at(-1).type).toBe("error");
+    expect(ev.some((e) => e.type === "message_stop")).toBe(false);
+  });
+
+  test("completion is delivered at the terminal event even if the body stays open", async () => {
+    const t0 = Date.now();
+    const m: Json = await (await post({ model: "claude-opus-5-5", max_tokens: 50, messages: user("SCENARIO:hangopen") })).json();
+    expect(m.content[0].text).toBe("done");
+    const ev = await events(await post({ model: "claude-opus-5-5", max_tokens: 50, stream: true, messages: user("SCENARIO:hangopen") }));
+    expect(ev.at(-1).type).toBe("message_stop");
+    expect(Date.now() - t0).toBeLessThan(5000);
+  }, 20000);
+
+  test("large request bodies (> 2 MB) are accepted", async () => {
+    const big = "x".repeat(3 * 1024 * 1024);
+    const res = await post({ model: "claude-opus-5-5", max_tokens: 50, messages: user(big) });
+    expect(res.status).toBe(200);
   });
 });
 

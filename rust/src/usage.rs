@@ -10,8 +10,15 @@ pub fn append_jsonl(path: &std::path::Path, record: &Value) {
     if let Some(dir) = path.parent() {
         let _ = fs::create_dir_all(dir);
     }
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(f, "{record}");
+    // One write of the whole line, so concurrent appenders do not interleave partial records.
+    let line = format!("{record}\n");
+    match OpenOptions::new().create(true).append(true).open(path) {
+        Ok(mut f) => {
+            if let Err(e) = f.write_all(line.as_bytes()) {
+                eprintln!("atp: cannot write {}: {e}", path.display());
+            }
+        }
+        Err(e) => eprintln!("atp: cannot open {}: {e}", path.display()),
     }
 }
 

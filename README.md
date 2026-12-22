@@ -1,15 +1,70 @@
-# copilot-claude-bridge
+# copilot-claude-bridge / `atp`
 
 Run **Claude Code** on **GitHub Copilot** models. A local proxy that speaks the
-Anthropic Messages API to Claude Code and the OpenAI Responses API to
-`api.githubcopilot.com`, so e.g. `gpt-6.3-astra` can stand in for Opus.
+Anthropic Messages API to Claude Code and the OpenAI Responses API to the
+Copilot API, so e.g. `gpt-6.3-astra` can stand in for Opus. `atp` (Rust, in
+`rust/`) is the main implementation. It supports several Copilot accounts and
+needs ~10 MB of RAM. The original Bun/TypeScript bridge (`src/`) is kept as the
+reference implementation; both pass the same black-box test suite.
 
 > ⚠️ This uses Copilot's API outside a GitHub-supported client. It is not
 > supported by GitHub or Anthropic, and Copilot's abuse detection applies.
-> Check your Copilot plan's terms (and your employer's policy for a company
-> seat) before relying on it.
+> Pooling seats of several people, or a company seat, is a terms-of-service and
+> policy question: check before relying on it.
 
-## Quick start
+## atp
+
+```sh
+cd rust && cargo build --release      # -> rust/target/release/atp(.exe); put it on PATH
+
+atp account add                       # GitHub device flow (Copilot's OAuth app)
+atp account add --from-gh example-user          # reuse a gh CLI login
+echo ghu_xxx | atp account add --token-stdin --name work
+atp account import ~/.copilot/accounts/tokens.json   # {"name": "ghu_..."} pool file
+atp account list [--check]            # --check: plan and premium requests left, from GitHub
+atp account remove work
+
+atp claude                            # starts the proxy if needed, runs claude through it
+atp claude -p "fix the tests" --model claude-haiku-5-5   # any claude arguments pass through
+atp status | atp stop | atp models [--account NAME] | atp serve
+```
+
+**Choosing accounts per run.** Leading proxy options of `atp claude` go to the
+proxy, and the rest (or everything after `--`) goes to claude:
+
+```sh
+atp claude --account alice,bob -p "..."                 # only these stored accounts
+atp claude --github-token "me:$(gh auth token)" -- -p "..."   # this token only, no stored accounts
+atp claude --map opus=gpt-6.2-sol                        # different model mapping
+```
+
+Each distinct combination runs as its own proxy instance, on a port derived from
+its options (`--port` to pin one), so runs with different accounts never mix.
+`atp serve` takes the same options (`--github-token` is repeatable and
+comma-separated, or set `ATP_GITHUB_TOKENS`). Tokens reach background instances
+through the environment, never the command line. Stored tokens live in
+`~/.atp/accounts.json` (set `ATP_HOME` to move it), with no further protection
+than your user profile.
+
+**Routing.** Each (Claude Code session, upstream model) pair is pinned to one account,
+so Copilot's prompt cache stays warm. Measured: 87.8% of a session's later input
+tokens were cache reads, against 23.7% on its first request. The first request picks
+among the healthy accounts whose `/models` include the model, using a rendezvous hash.
+That choice is stable across restarts and when accounts are added. The session moves
+only when its account fails:
+
+- 429: cooldown per `Retry-After`;
+- quota: 1 h cooldown;
+- 401/403: 10 min cooldown after a credential refresh;
+- model unavailable: that account is marked as not serving the model.
+
+After moving, the session stays on the new account. If every account that serves the
+model is cooling down, the client gets an immediate 429 with `Retry-After`. Stored
+tokens are exchanged for Copilot tokens, and the exchange also returns the account's
+API base (individual, business or enterprise). Tokens the exchange refuses, such as
+`gh` CLI tokens, are used directly.
+
+## Bun bridge (reference implementation)
 
 Requirements: [Bun](https://bun.sh) ≥ 1.3, `gh` signed in to an account with a
 Copilot plan, Claude Code.
@@ -90,3 +145,29 @@ bun run test          # black-box conformance suite against a mock Copilot
 The suite drives the bridge over HTTP only, so it can also check other
 implementations: `BRIDGE_CMD="path/to/binary" bun test`. The translation
 contract is in [docs/SPEC.md](docs/SPEC.md).
+
+```sh
+NO_PROXY=127.0.0.1,localhost BRIDGE_CMD="rust/target/release/atp.exe serve" bun test test/conformance.test.ts
+bun test test/multiaccount.test.ts    # atp accounts, stickiness, failover (mock GitHub + Copilot)
+```
+
+## Opus 5.5 vs gpt-6.3-astra through atp (eval/)
+
+`eval/run.ts` runs the same Claude Code task twice from a fresh repo: once on Claude
+Opus 5.5, once on `gpt-6.3-astra` through the bridge. Six tasks (bug fix through a
+regex engine and an exact `json.loads` clone), 3 runs each, are graded by hidden tests.
+The hidden tests were validated against reference solutions. `eval/judge.ts` then runs
+a blind, order-swapped pairwise review by both models (2026-12-23):
+
+| | Opus 5.5 | gpt-6.3-astra via atp |
+|---|---|---|
+| Hidden tests, perfect runs | 15/18 (3 × one L3 error-position edge case) | 18/18 |
+| Mean wall time | 458 s (L5 runs hit the 30 min cap while still fuzzing correct code) | 140 s |
+| Blind review, Opus judge | preferred 30/36 | 6/36 |
+| Blind review, astra judge | 11/36 | preferred 25/36 |
+
+The judges mostly prefer their own model. Where both agree:
+- **L1:** astra is better. All three Opus runs kept an `encode('ascii','ignore')` that
+  silently drops separators such as em dashes in `slugify`.
+- **L6:** Opus is better. Its parser is an iterative CPython-faithful scanner with
+  `bytes`/BOM handling, matching messages and much heavier fuzzing.

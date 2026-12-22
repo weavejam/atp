@@ -22,20 +22,23 @@ impl Usage {
 }
 
 /// Splits an SSE byte stream into the JSON payloads of its `data:` lines.
+///
+/// Buffers raw bytes and decodes only complete frames: network chunks may split a multi-byte
+/// UTF-8 character (CJK text, emoji), which per-chunk decoding would turn into U+FFFD.
 #[derive(Default)]
 pub struct SseParser {
-    buf: String,
+    buf: Vec<u8>,
 }
 
 impl SseParser {
-    pub fn push(&mut self, chunk: &[u8]) -> Vec<Value> {
-        self.buf.push_str(&String::from_utf8_lossy(chunk));
-        if self.buf.contains('\r') {
-            self.buf = self.buf.replace("\r\n", "\n");
-        }
+    /// Ok(payload) per complete event; Err(text) for a data payload that is not valid JSON.
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<Result<Value, String>> {
+        // '\r' (0x0D) never occurs inside a UTF-8 multi-byte sequence, so dropping it is safe.
+        self.buf.extend(chunk.iter().copied().filter(|b| *b != b'\r'));
         let mut out = vec![];
-        while let Some(i) = self.buf.find("\n\n") {
-            let frame: String = self.buf.drain(..i + 2).collect();
+        while let Some(i) = self.buf.windows(2).position(|w| w == b"\n\n") {
+            let frame: Vec<u8> = self.buf.drain(..i + 2).collect();
+            let frame = String::from_utf8_lossy(&frame);
             let data = frame
                 .lines()
                 .filter_map(|l| l.strip_prefix("data:"))
@@ -45,12 +48,11 @@ impl SseParser {
             if data.is_empty() || data == "[DONE]" {
                 continue;
             }
-            if let Ok(v) = serde_json::from_str(&data) {
-                out.push(v);
-            }
+            out.push(serde_json::from_str(&data).map_err(|_| data.chars().take(200).collect()));
         }
         out
     }
+
 }
 
 pub fn sse_frame(ev: &Value) -> String {
@@ -80,6 +82,8 @@ pub struct Translator {
     pub error: Option<String>,
     pub reasoning_items: u64,
     pub ended: bool,
+    /// Upstream sent response.completed / response.incomplete (a clean end).
+    pub terminal: bool,
     /// Model name reported by the upstream (e.g. a dated snapshot), for the usage log.
     pub seen_model: Option<String>,
 }
@@ -104,6 +108,7 @@ impl Translator {
             error: None,
             reasoning_items: 0,
             ended: false,
+            terminal: false,
             seen_model: None,
         }
     }
@@ -267,6 +272,7 @@ impl Translator {
                 }
             }
             t @ ("response.completed" | "response.incomplete") => {
+                self.terminal = true;
                 let r = ev.get("response").unwrap_or(&empty);
                 if let Some(u) = r.get("usage") {
                     let num = |v: Option<&Value>| v.and_then(Value::as_u64).unwrap_or(0);
@@ -303,13 +309,34 @@ impl Translator {
         }
     }
 
+    /// An upstream data frame that is not JSON: a protocol error, not something to skip silently.
+    pub fn malformed(&mut self, payload: &str, out: &mut Vec<Value>) {
+        self.fail(format!("malformed upstream event: {payload}"), out);
+    }
+
+    /// Ends the response with an error event (no fabricated message_stop).
+    pub fn fail(&mut self, msg: String, out: &mut Vec<Value>) {
+        if self.ended {
+            return;
+        }
+        out.push(json!({ "type": "error", "error": { "type": "api_error", "message": msg } }));
+        self.stop_reason = "error".into();
+        self.error = Some(msg);
+        self.ended = true;
+    }
+
     fn upstream_model_seen(&mut self, m: &str) {
         self.seen_model = Some(m.to_string());
     }
 
-    /// Closes open blocks and emits message_delta + message_stop.
+    /// Closes open blocks and emits message_delta + message_stop, but only after a terminal
+    /// upstream event: a stream that just stops is reported as interrupted, never as end_turn.
     pub fn finish(&mut self, out: &mut Vec<Value>) {
         if self.ended {
+            return;
+        }
+        if !self.terminal {
+            self.fail("upstream stream ended before the response completed".into(), out);
             return;
         }
         self.flush_searches(out);
@@ -364,7 +391,14 @@ pub fn collect_message(events: &[Value]) -> Result<Value, Value> {
     }
     for (i, js) in partial {
         if let Some(Some(b)) = blocks.get_mut(i) {
-            b["input"] = serde_json::from_str(if js.is_empty() { "{}" } else { &js }).unwrap_or_else(|_| json!({}));
+            b["input"] = if js.trim().is_empty() {
+                json!({})
+            } else {
+                match serde_json::from_str(&js) {
+                    Ok(v) => v,
+                    Err(_) => return Err(json!({ "type": "error", "error": { "type": "api_error", "message": format!("upstream sent invalid tool arguments: {}", js.chars().take(200).collect::<String>()) } })),
+                }
+            };
         }
     }
     msg["content"] = Value::Array(blocks.into_iter().flatten().collect());

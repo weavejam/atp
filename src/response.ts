@@ -40,7 +40,8 @@ export async function* readSse(body: ReadableStream<Uint8Array>): AsyncGenerator
       }
     }
   } finally {
-    reader.releaseLock();
+    // Also on early exit (terminal event seen, client gone): close the upstream body.
+    await reader.cancel().catch(() => {});
   }
 }
 
@@ -65,6 +66,7 @@ export async function* translateStream(
   let next = 0;
   let sawToolUse = false;
   let stop = "end_turn";
+  let terminal = false;
   const citations: Json[] = [];
   // Search results are emitted once the answer is done, so titles can come from
   // its url_citation annotations (Copilot's action.sources carry only URLs).
@@ -171,6 +173,7 @@ export async function* translateStream(
           const why = r.incomplete_details?.reason;
           stop = why === "max_output_tokens" ? "max_tokens" : why === "content_filter" ? "refusal" : "end_turn";
         }
+        terminal = true;
         break;
       }
       case "response.failed":
@@ -181,8 +184,16 @@ export async function* translateStream(
         return;
       }
     }
+    // Stop at the terminal event: the upstream body may stay open after it.
+    if (terminal) break;
   }
 
+  // A stream that just stops is reported as interrupted, never as a normal end_turn.
+  if (!terminal) {
+    result.error = "upstream stream ended before the response completed";
+    yield sse("error", { type: "error", error: { type: "api_error", message: result.error } });
+    return;
+  }
   while (pendingSearches.length) { const p = pendingSearches.shift()!; yield* searchResult(p.id, p.sources); }
   for (const [, index] of open) yield sse("content_block_stop", { type: "content_block_stop", index });
   if (sawToolUse && stop === "end_turn") stop = "tool_use";

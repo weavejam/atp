@@ -26,7 +26,7 @@ fn gh_headers(rb: reqwest::RequestBuilder, token: &str) -> reqwest::RequestBuild
 }
 
 async fn get_json(http: &reqwest::Client, url: &str, token: &str) -> Result<Value, (u16, String)> {
-    let res = gh_headers(http.get(url), token).send().await.map_err(|e| (0, e.to_string()))?;
+    let res = gh_headers(http.get(url), token).timeout(std::time::Duration::from_secs(20)).send().await.map_err(|e| (0, e.to_string()))?;
     let status = res.status().as_u16();
     let text = res.text().await.unwrap_or_default();
     if !(200..300).contains(&status) {
@@ -55,7 +55,6 @@ pub struct AccountInfo {
     pub login: String,
     pub plan: String,
     pub premium_remaining: Option<f64>,
-    pub api: Option<String>,
 }
 
 pub async fn account_info(http: &reqwest::Client, github_token: &str) -> Result<AccountInfo, String> {
@@ -67,7 +66,6 @@ pub async fn account_info(http: &reqwest::Client, github_token: &str) -> Result<
         login: user["login"].as_str().unwrap_or("").to_string(),
         plan: format!("{}/{}", cop["copilot_plan"].as_str().unwrap_or("?"), cop["access_type_sku"].as_str().unwrap_or("?")),
         premium_remaining: cop["quota_snapshots"]["premium_interactions"]["remaining"].as_f64(),
-        api: cop["endpoints"]["api"].as_str().map(String::from),
     })
 }
 

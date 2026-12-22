@@ -73,7 +73,8 @@ impl Config {
             integration_id: var("COPILOT_INTEGRATION_ID").unwrap_or_else(|| "vscode-chat".into()),
             models,
             extra_instructions: var("EXTRA_INSTRUCTIONS").or_else(|| fstr("extra_instructions")).unwrap_or_default(),
-            max_output_tokens: var("MAX_OUTPUT_TOKENS").and_then(|v| v.parse().ok()).unwrap_or(128_000),
+            // At least 16: requests clamp max_tokens into 16..=max_output_tokens.
+            max_output_tokens: var("MAX_OUTPUT_TOKENS").and_then(|v| v.parse::<u64>().ok()).unwrap_or(128_000).max(16),
             ping_ms: var("PING_MS").and_then(|v| v.parse().ok()).unwrap_or(10_000),
             retries: var("UPSTREAM_RETRIES").and_then(|v| v.parse().ok()).unwrap_or(3),
             usage_log: path_or("USAGE_LOG", Some(store::path("usage.jsonl"))),
@@ -84,20 +85,24 @@ impl Config {
         }
     }
 
-    /// Recomputes the instance id from the options that change which accounts and models are used.
+    /// Fingerprint of everything that decides which accounts and models an instance uses, wherever
+    /// it came from (flags, environment, config file). Credentials enter only as hashes.
     pub fn finalize_instance(&mut self) {
-        if self.github_tokens.is_empty() && self.account_filter.is_empty() && !self.models_overridden {
-            self.instance = "default".into();
-            return;
-        }
-        // Tokens enter the id only as hashes; the id itself is a hash again.
-        let mut parts: Vec<String> = self.github_tokens.iter().map(|(_, t)| format!("t:{}", crate::codec::short_hash(t, 16))).collect();
+        let h = |s: &str| crate::codec::short_hash(s, 16);
+        let mut parts: Vec<String> = self.github_tokens.iter().map(|(n, t)| format!("t:{n}:{}", h(t))).collect();
         parts.extend(self.account_filter.iter().map(|a| format!("a:{a}")));
-        if self.models_overridden {
-            parts.extend(self.models.iter().map(|(k, v)| format!("m:{k}={v}")));
-        }
+        parts.extend(self.models.iter().map(|(k, v)| format!("m:{k}={v}")));
+        parts.push(format!("gh:{}", self.gh_user));
+        parts.push(format!("static:{}", if self.static_token.is_empty() { String::new() } else { h(&self.static_token) }));
+        parts.push(format!("up:{}", self.upstream_override.clone().unwrap_or_default()));
         parts.sort();
         self.instance = crate::codec::short_hash(&parts.join("|"), 10);
+    }
+
+    /// Whether this instance was customized per run (--github-token / --account / --map /
+    /// ATP_GITHUB_TOKENS); such instances get their own derived port.
+    pub fn customized(&self) -> bool {
+        !self.github_tokens.is_empty() || !self.account_filter.is_empty() || self.models_overridden
     }
 
     /// Applies `--map family=model` overrides.
@@ -113,9 +118,9 @@ impl Config {
         Ok(())
     }
 
-    /// Default port of an instance: 4142 for the default one, else derived from its id.
+    /// Default port: 4142 for the uncustomized instance, else derived from the fingerprint.
     pub fn instance_port(&self) -> u16 {
-        if self.instance == "default" {
+        if !self.customized() {
             return 4142;
         }
         4200 + (u64::from_str_radix(&self.instance[..6], 16).unwrap_or(0) % 600) as u16

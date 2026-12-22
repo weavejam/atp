@@ -103,26 +103,65 @@ enum AccountCmd {
 }
 
 /// Accounts the proxy serves: COPILOT_TOKEN (single, static), else stored accounts, else the gh CLI.
-pub fn build_accounts(cfg: &Config) -> Vec<Arc<Account>> {
+/// The accounts an instance serves. An explicit --account selection is never widened: if it
+/// matches nothing the result is empty (no silent fallback to another account). Only an
+/// unconfigured setup (no tokens, no stored accounts, no filter) uses the GitHub CLI's login.
+pub fn build_accounts(cfg: &Config) -> Result<Vec<Arc<Account>>, String> {
     if !cfg.static_token.is_empty() {
-        return vec![Account::new("static", "", Kind::Static, &cfg.static_token)];
+        return Ok(vec![Account::new("static", "", Kind::Static, &cfg.static_token)]);
     }
     if !cfg.github_tokens.is_empty() {
-        return cfg.github_tokens.iter().map(|(name, tok)| Account::new(name, "", Kind::Stored, tok)).collect();
+        return Ok(cfg.github_tokens.iter().map(|(name, tok)| Account::new(name, "", Kind::Stored, tok)).collect());
     }
-    let mut stored = store::load_accounts();
+    let mut stored = store::load_accounts()?;
     if !cfg.account_filter.is_empty() {
-        for want in &cfg.account_filter {
-            if !stored.iter().any(|a| &a.name == want) {
-                eprintln!("atp: warning: no stored account named {want}");
-            }
-        }
         stored.retain(|a| cfg.account_filter.contains(&a.name));
+        return Ok(stored.iter().map(|a| Account::new(&a.name, &a.login, Kind::Stored, &a.github_token)).collect());
     }
     if stored.is_empty() {
-        return vec![Account::new("gh", &cfg.gh_user, Kind::GhCli(cfg.gh_user.clone()), "")];
+        return Ok(vec![Account::new("gh", &cfg.gh_user, Kind::GhCli(cfg.gh_user.clone()), "")]);
     }
-    stored.iter().map(|a| Account::new(&a.name, &a.login, Kind::Stored, &a.github_token)).collect()
+    Ok(stored.iter().map(|a| Account::new(&a.name, &a.login, Kind::Stored, &a.github_token)).collect())
+}
+
+/// Accounts for starting a server: like build_accounts, but an explicit selection that matches
+/// nothing is an error.
+fn startup_accounts(cfg: &Config) -> Vec<Arc<Account>> {
+    let accounts = build_accounts(cfg).unwrap_or_else(|e| fail(e));
+    if accounts.is_empty() {
+        let known: Vec<String> = store::load_accounts().unwrap_or_default().into_iter().map(|a| a.name).collect();
+        fail(format!("--account {} matches no stored account (stored: {})", cfg.account_filter.join(","), if known.is_empty() { "none".into() } else { known.join(", ") }));
+    }
+    accounts
+}
+
+enum Located {
+    /// The matching instance answers on this port.
+    Found(u16),
+    /// Nothing listens here: start the instance on this port.
+    Vacant(u16),
+}
+
+/// Finds the instance for cfg: on its port, or (for a derived port) on the next few ports.
+/// An explicit port must hold the matching instance or be free.
+async fn locate_instance(cfg: &Config) -> Result<Located, String> {
+    let tries = if cfg.port_explicit { 1 } else { 10 };
+    let mut vacant: Option<u16> = None;
+    let mut probe = cfg.clone();
+    for i in 0..tries {
+        probe.port = cfg.port.wrapping_add(i);
+        match instance_on_port(&probe).await {
+            Some(id) if id == cfg.instance => return Ok(Located::Found(probe.port)),
+            Some(id) if cfg.port_explicit => return Err(format!("port {} is used by atp instance {id}, not {}", probe.port, cfg.instance)),
+            Some(_) => {}
+            None => {
+                if vacant.is_none() {
+                    vacant = Some(probe.port);
+                }
+            }
+        }
+    }
+    vacant.map(Located::Vacant).ok_or_else(|| format!("ports {}..{} are all used by other atp instances; pass --port", cfg.port, cfg.port as u32 + tries as u32 - 1))
 }
 
 /// Config for an instance: environment + config file + these serve options.
@@ -271,7 +310,7 @@ async fn import_accounts(file: PathBuf, only: Vec<String>) {
 
 async fn list_accounts(check: bool) {
     let cfg = Config::load();
-    let accounts = store::load_accounts();
+    let accounts = store::load_accounts().unwrap_or_else(|e| fail(e));
     if accounts.is_empty() {
         println!("no stored accounts (the proxy uses the GitHub CLI's token). Add one: atp account add");
         return;
@@ -297,9 +336,16 @@ async fn list_accounts(check: bool) {
 }
 
 async fn status(opts: ServeOpts) {
-    let cfg = instance_config(&opts);
+    let mut cfg = instance_config(&opts);
+    match locate_instance(&cfg).await {
+        Ok(Located::Found(p)) => cfg.port = p,
+        _ => {
+            println!("atp instance {} is not running (start: atp serve, or just atp claude)", cfg.instance);
+            return;
+        }
+    }
     let Some(h) = server_json(&cfg, "/health").await else {
-        println!("atp proxy is not running on {} (start: atp serve, or just atp claude)", base_url(&cfg));
+        println!("atp instance {} stopped responding on {}", cfg.instance, base_url(&cfg));
         return;
     };
     println!("atp {} instance {} on {}  upstream: {}  models: {}", h["version"].as_str().unwrap_or("?"), h["instance"].as_str().unwrap_or("?"), base_url(&cfg), h["upstream"].as_str().unwrap_or("?"), h["models"]);
@@ -323,7 +369,7 @@ async fn status(opts: ServeOpts) {
 async fn models(account: Option<String>) {
     let cfg = Config::load();
     let http = http();
-    for a in build_accounts(&cfg).into_iter().filter(|a| account.as_ref().map_or(true, |n| &a.name == n)) {
+    for a in build_accounts(&cfg).unwrap_or_else(|e| fail(e)).into_iter().filter(|a| account.as_ref().map_or(true, |n| &a.name == n)) {
         match a.refresh_models(&cfg, &http).await {
             Ok(_) => println!("{}: {}", a.name, a.model_ids().join(", ")),
             Err(e) => println!("{}: ERROR {e}", a.name),
@@ -393,6 +439,9 @@ mod win {
                     if h.is_null() || h as isize == -1 {
                         continue;
                     }
+                    if saved.iter().any(|(seen, _)| *seen == h) {
+                        continue; // stdout and stderr can be the same handle
+                    }
                     let mut flags = 0u32;
                     if GetHandleInformation(h, &mut flags) != 0 {
                         saved.push((h, flags & HANDLE_FLAG_INHERIT));
@@ -441,17 +490,10 @@ async fn instance_on_port(cfg: &Config) -> Option<String> {
 async fn run_claude(raw: Vec<String>) {
     let (opts, args) = split_claude_args(raw);
     let mut cfg = instance_config(&opts);
-    // Another instance on the derived port: probe the next ports (an explicit port must match).
-    let mut found = false;
-    for _ in 0..10 {
-        match instance_on_port(&cfg).await {
-            Some(id) if id == cfg.instance => { found = true; break; }
-            Some(_) if !cfg.port_explicit => cfg.port += 1,
-            Some(id) => fail(format!("port {} is used by atp instance {id}, not {}; pass --port", cfg.port, cfg.instance)),
-            None => break,
-        }
-    }
-    if !found && instance_on_port(&cfg).await.is_none() {
+    let located = locate_instance(&cfg).await.unwrap_or_else(|e| fail(e));
+    if let Located::Vacant(p) = located {
+        cfg.port = p;
+        startup_accounts(&cfg); // fail here, with a clear message, rather than in the background
         spawn_background_server(&cfg).unwrap_or_else(|e| fail(format!("cannot start the proxy: {e}")));
         let mut up = false;
         for _ in 0..75 {
@@ -464,6 +506,8 @@ async fn run_claude(raw: Vec<String>) {
         if !up {
             fail(format!("the proxy did not start; see {}", store::path("server.log").display()));
         }
+    } else if let Located::Found(p) = located {
+        cfg.port = p;
     }
     // Loopback must bypass any HTTP proxy, or Esc never reaches atp (and costs tokens).
     let mut no_proxy: Vec<String> = vec!["127.0.0.1".into(), "localhost".into()];
@@ -501,7 +545,7 @@ async fn main() {
     match cli.cmd {
         Cmd::Serve(opts) => {
             let cfg = instance_config(&opts);
-            let pool = Arc::new(Pool::new(build_accounts(&cfg)));
+            let pool = Arc::new(Pool::new(startup_accounts(&cfg)));
             if let Err(e) = server::serve(cfg, pool).await {
                 fail(e);
             }
@@ -520,10 +564,16 @@ async fn main() {
         }
         Cmd::Status(opts) => status(opts).await,
         Cmd::Stop(opts) => {
-            let cfg = instance_config(&opts);
-            match local_http().post(format!("{}/shutdown", base_url(&cfg))).send().await {
-                Ok(_) => println!("stopped atp on {}", base_url(&cfg)),
-                Err(_) => println!("atp is not running on {}", base_url(&cfg)),
+            let mut cfg = instance_config(&opts);
+            match locate_instance(&cfg).await {
+                Ok(Located::Found(p)) => {
+                    cfg.port = p;
+                    match local_http().post(format!("{}/shutdown", base_url(&cfg))).send().await {
+                        Ok(_) => println!("stopped atp instance {} on {}", cfg.instance, base_url(&cfg)),
+                        Err(e) => fail(format!("could not stop {}: {e}", base_url(&cfg))),
+                    }
+                }
+                _ => println!("atp instance {} is not running", cfg.instance),
             }
         }
         Cmd::Models { account } => models(account).await,

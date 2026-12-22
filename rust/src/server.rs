@@ -13,7 +13,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::codec::now_iso;
 use crate::config::Config;
 use crate::github;
-use crate::pool::{classify, Failure, Lease, Pool};
+use crate::pool::{ceil_secs, classify, Failure, FailureKind, Lease, Pool};
 use crate::request::{translate_request, Translated};
 use crate::response::{collect_message, sse_frame, SseParser, Translator};
 use crate::{tokens, usage};
@@ -87,6 +87,9 @@ fn context_overflow(text: &str) -> Option<String> {
     Some("prompt is too long".into())
 }
 
+/// Largest accepted request body (base64 images/PDFs plus up to ~1M tokens of history).
+const MAX_BODY_BYTES: usize = 256 * 1024 * 1024;
+
 fn zero_usage() -> Value {
     json!({ "input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0 })
 }
@@ -106,21 +109,28 @@ struct UpstreamError {
 async fn call_upstream(app: &App, t: &Translated) -> Result<(reqwest::Response, Lease), UpstreamError> {
     let key = format!("{}|{}", t.session, t.upstream_model);
     let mut exclude: HashSet<String> = HashSet::new();
-    let mut last_err: Option<UpstreamError> = None;
+    let mut last_err: Option<(FailureKind, UpstreamError)> = None;
     app.pool.refresh_stale_models(&app.cfg, &app.http);
     loop {
         let lease = match app.pool.pick(&key, &t.upstream_model, &exclude) {
             Ok(l) => l,
-            Err(Some(soonest)) => {
-                // Every account that serves the model is cooling down: tell the client when to retry.
-                return Err(UpstreamError {
-                    status: 429,
-                    text: "all Copilot accounts that serve this model are rate limited or cooling down".into(),
-                    retry_after: Some(soonest.as_secs().max(1).to_string()),
+            Err(soonest) => {
+                // Nothing left to try. If this request itself just failed with an upstream
+                // outage (5xx / network) or an auth problem, report that, not a made-up rate limit.
+                if let Some((kind, err)) = last_err {
+                    if !matches!(kind, FailureKind::RateLimited | FailureKind::Quota) {
+                        return Err(err);
+                    }
+                }
+                return Err(match soonest {
+                    // Every account that serves the model is cooling down: tell the client when to retry.
+                    Some(d) => UpstreamError {
+                        status: 429,
+                        text: "all Copilot accounts that serve this model are rate limited or cooling down".into(),
+                        retry_after: Some(ceil_secs(d).max(1).to_string()),
+                    },
+                    None => UpstreamError { status: 503, text: format!("no Copilot account serves model {}", t.upstream_model), retry_after: None },
                 });
-            }
-            Err(None) => {
-                return Err(last_err.unwrap_or_else(|| UpstreamError { status: 503, text: format!("no Copilot account serves model {}", t.upstream_model), retry_after: None }));
             }
         };
         let acct = lease.account.clone();
@@ -147,9 +157,15 @@ async fn call_upstream(app: &App, t: &Translated) -> Result<(reqwest::Response, 
                     let st = r.status().as_u16();
                     let ra = retry_after(&r);
                     let ra_hdr = r.headers().get("retry-after").and_then(|v| v.to_str().ok()).map(String::from);
-                    if st == 401 && !refreshed {
+                    let text_needed = st == 403 || st == 400 || st == 404 || st == 429;
+                    let (text, r) = if text_needed { (r.text().await.unwrap_or_default(), None) } else { (String::new(), Some(r)) };
+                    let classified = classify(st, &text, ra, &t.upstream_model);
+                    // Auth trouble (401, non-quota 403): refresh the credentials once and retry.
+                    if (st == 401 || matches!(classified, Some(Failure::Auth))) && !refreshed {
                         refreshed = true;
-                        let _ = acct.credentials(&app.cfg, &app.http, true).await;
+                        if let Err(e) = acct.credentials(&app.cfg, &app.http, true).await {
+                            debug(app, json!({ "kind": "refresh_failed", "account": acct.name, "error": e }));
+                        }
                         continue;
                     }
                     let alternatives = {
@@ -157,20 +173,24 @@ async fn call_upstream(app: &App, t: &Translated) -> Result<(reqwest::Response, 
                         ex.insert(acct.name.clone());
                         app.pool.has_candidate(&t.upstream_model, &ex)
                     };
-                    // Transient trouble with no other account to go to: wait and retry here.
-                    let wait = ra.unwrap_or(Duration::from_millis(1000 << attempt));
                     // Transient trouble with no other account to go to: wait briefly and retry here.
                     // Longer waits go back to the client as 429 + retry-after (Claude Code backs off).
-                    if (st == 429 || st >= 500) && !alternatives && attempt < app.cfg.retries && wait <= Duration::from_secs(5) {
+                    let wait = ra.unwrap_or(Duration::from_millis(1000 << attempt));
+                    let transient = matches!(classified, Some(Failure::RateLimited(_))) || st >= 500;
+                    if transient && !alternatives && attempt < app.cfg.retries && wait <= Duration::from_secs(5) {
+                        if st == 429 {
+                            // Publish the cooldown now so concurrent requests see it; a success clears it.
+                            acct.note_failure(&Failure::RateLimited(Some(wait)), &t.upstream_model, &format!("HTTP 429 {text}"));
+                        }
                         debug(app, json!({ "kind": "retry", "account": acct.name, "status": st, "attempt": attempt, "waitMs": wait.as_millis() as u64 }));
                         drop(r);
                         tokio::time::sleep(wait).await;
                         attempt += 1;
                         continue;
                     }
-                    let text = r.text().await.unwrap_or_default();
+                    let text = match r { Some(r) => r.text().await.unwrap_or_default(), None => text };
                     let err = UpstreamError { status: st, text: text.clone(), retry_after: ra_hdr };
-                    match classify(st, &text, ra) {
+                    match classified.or_else(|| classify(st, &text, ra, &t.upstream_model)) {
                         Some(f) => break Err((f, err)),
                         None if st >= 500 => break Err((Failure::Unreachable, err)),
                         None => return Err(err), // the request itself is at fault: no failover
@@ -188,14 +208,14 @@ async fn call_upstream(app: &App, t: &Translated) -> Result<(reqwest::Response, 
         };
         match outcome {
             Ok(res) => {
-                acct.note_success();
+                acct.note_success(&t.upstream_model);
                 return Ok((res, lease));
             }
             Err((failure, err)) => {
                 acct.note_failure(&failure, &t.upstream_model, &format!("HTTP {} {}", err.status, err.text));
                 debug(app, json!({ "kind": "failover", "account": acct.name, "status": err.status, "text": err.text.chars().take(300).collect::<String>() }));
                 exclude.insert(acct.name.clone());
-                last_err = Some(err);
+                last_err = Some((failure.kind(), err));
             }
         }
     }
@@ -213,8 +233,14 @@ impl Booking {
     fn book(&self, t: &Translator, error: Option<String>) {
         let ms = self.started.elapsed().as_millis() as u64;
         let model = t.seen_model.clone().unwrap_or_else(|| t.upstream_model.clone());
-        debug(&self.app, json!({ "kind": "done", "account": self.account, "session": self.session, "upstreamModel": model, "stop": t.stop_reason, "reasoningItems": t.reasoning_items, "usage": t.usage.to_json(), "ms": ms, "error": error }));
-        let mut rec = json!({ "t": now_iso(), "clientModel": self.client_model, "upstreamModel": model, "account": self.account, "session": self.session, "usage": t.usage.to_json(), "stop": t.stop_reason, "ms": ms });
+        // An outcome with an error never carries a success stop reason.
+        let stop = match &error {
+            Some(e) if e == "client aborted" => "aborted".to_string(),
+            Some(_) => "error".to_string(),
+            None => t.stop_reason.clone(),
+        };
+        debug(&self.app, json!({ "kind": "done", "account": self.account, "session": self.session, "upstreamModel": model, "stop": stop, "reasoningItems": t.reasoning_items, "usage": t.usage.to_json(), "ms": ms, "error": error }));
+        let mut rec = json!({ "t": now_iso(), "clientModel": self.client_model, "upstreamModel": model, "account": self.account, "session": self.session, "usage": t.usage.to_json(), "stop": stop, "ms": ms });
         if let Some(e) = error {
             rec["error"] = json!(e);
         }
@@ -245,7 +271,7 @@ async fn messages(app: Arc<App>, body: Bytes) -> Response<Body> {
         Ok(x) => x,
         Err(e) => {
             debug(&app, json!({ "kind": "http_error", "status": e.status, "text": e.text.chars().take(800).collect::<String>() }));
-            usage::record(&app.cfg, &json!({ "t": now_iso(), "clientModel": client_model, "upstreamModel": t.upstream_model, "usage": zero_usage(), "stop": "error", "ms": started.elapsed().as_millis() as u64, "error": e.status.to_string() }));
+            usage::record(&app.cfg, &json!({ "t": now_iso(), "clientModel": client_model, "upstreamModel": t.upstream_model, "session": crate::codec::short_hash(&t.session, 12), "usage": zero_usage(), "stop": "error", "ms": started.elapsed().as_millis() as u64, "error": e.status.to_string() }));
             if let Some(msg) = context_overflow(&e.text) {
                 return error_response(400, &msg, &[]);
             }
@@ -262,19 +288,25 @@ async fn messages(app: Arc<App>, body: Bytes) -> Response<Body> {
         let mut events = vec![tr.start()];
         let mut parser = SseParser::default();
         let mut bytes = upstream.bytes_stream();
-        while let Some(chunk) = bytes.next().await {
-            match chunk {
-                Ok(b) => {
+        // Stop reading at the terminal event: the body may stay open after response.completed.
+        while !tr.ended && !tr.terminal {
+            match bytes.next().await {
+                Some(Ok(b)) => {
                     for ev in parser.push(&b) {
-                        tr.on_event(&ev, &mut events);
+                        match ev {
+                            Ok(ev) => tr.on_event(&ev, &mut events),
+                            Err(raw) => tr.malformed(&raw, &mut events),
+                        }
                     }
                 }
-                Err(e) => {
+                Some(Err(e)) => {
                     booking.book(&tr, Some(e.to_string()));
                     return error_response(502, &format!("stream interrupted: {e}"), &[]);
                 }
+                None => break,
             }
         }
+        drop(bytes);
         tr.finish(&mut events);
         let err = tr.error.clone();
         booking.book(&tr, err);
@@ -309,7 +341,7 @@ async fn pump(app: Arc<App>, upstream: reqwest::Response, mut tr: Translator, bo
     let mut parser = SseParser::default();
     let mut bytes = upstream.bytes_stream();
     let mut out: Vec<Value> = vec![];
-    while !aborted && !tr.ended {
+    while !aborted && !tr.ended && !tr.terminal {
         tokio::select! {
             _ = tx.closed() => { aborted = true; }
             _ = tokio::time::sleep_until(last + ping_every) => {
@@ -323,7 +355,12 @@ async fn pump(app: Arc<App>, upstream: reqwest::Response, mut tr: Translator, bo
             }
             chunk = bytes.next() => match chunk {
                 Some(Ok(b)) => {
-                    for ev in parser.push(&b) { tr.on_event(&ev, &mut out); }
+                    for ev in parser.push(&b) {
+                        match ev {
+                            Ok(ev) => tr.on_event(&ev, &mut out),
+                            Err(raw) => tr.malformed(&raw, &mut out),
+                        }
+                    }
                     // Idle time counts from the last write to the client: upstream bytes that
                     // produce no events (SSE comments, silent reasoning) must not suppress pings.
                     if !out.is_empty() { last = tokio::time::Instant::now(); last_write = last; }
@@ -395,7 +432,12 @@ async fn dispatch(State(app): State<Arc<App>>, method: Method, uri: Uri, body: B
         return json_response(StatusCode::OK, &usage::summarize(&app.cfg, days), &[]);
     }
     if method == Method::POST && path == "/reload" {
-        let fresh = crate::build_accounts(&app.cfg);
+        // A store read error keeps the current accounts; a selection that now matches nothing
+        // leaves this instance without accounts (never another account).
+        let fresh = match crate::build_accounts(&app.cfg) {
+            Ok(f) => f,
+            Err(e) => return error_response(500, &format!("reload failed, accounts unchanged: {e}"), &[]),
+        };
         let n = fresh.len();
         app.pool.set_accounts(fresh);
         let warm = app.clone();
@@ -421,7 +463,11 @@ pub async fn serve(cfg: Config, pool: Arc<Pool>) -> Result<(), String> {
     let app = Arc::new(App { cfg, pool, http, shutdown: Notify::new() });
     let warm = app.clone();
     tokio::spawn(async move { warm.pool.warm_up(&warm.cfg, &warm.http).await });
-    let router = axum::Router::new().fallback(dispatch).with_state(app.clone());
+    // Claude Code requests with long histories, images or PDFs easily exceed axum's 2 MB default.
+    let router = axum::Router::new()
+        .fallback(dispatch)
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .with_state(app.clone());
     let stop = app.clone();
     axum::serve(listener, router)
         .with_graceful_shutdown(async move {

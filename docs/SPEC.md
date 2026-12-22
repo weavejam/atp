@@ -101,6 +101,19 @@ citations. Titles come from the source, then the citation title for that URL, th
 End: stop any open blocks; `message_delta {stop_reason}` where `stop_reason` is `tool_use` if any function call
 occurred and the reason would otherwise be `end_turn`; `message_stop`.
 
+Stream integrity:
+- Stop reading the upstream at the first terminal event (`completed`, `incomplete`, `failed`,
+  `error`) and close the connection. The upstream body may stay open after it.
+- **Only a terminal `completed`/`incomplete` produces `message_stop`.** An upstream body that
+  ends without one is reported as an `error` event, or as HTTP 502 for non-streaming requests,
+  and never as a normal `end_turn`.
+- A data frame that is not JSON is a protocol error (an `error` event), not silently skipped.
+  Non-streaming tool arguments that are not valid JSON are an error too.
+- Decode UTF-8 per complete SSE frame, never per network chunk, because chunks split
+  multi-byte characters.
+- Accept request bodies up to at least 256 MB. Claude Code histories with images or PDFs
+  exceed 2 MB.
+
 **Usage**: `cache_read_input_tokens = input_tokens_details.cached_tokens`,
 `cache_creation_input_tokens = input_tokens_details.cache_write_tokens`,
 `input_tokens = input_tokens − both`, `output_tokens = output_tokens`.

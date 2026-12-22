@@ -319,11 +319,13 @@ pub fn translate_request(cfg: &Config, req: &Value) -> Translated {
     };
 
     // ---- prompt cache key: one per Claude Code session + model
+    // Session id from metadata.user_id JSON; a user_id that is not JSON is used as is (as the
+    // Bun bridge does); otherwise the instructions prefix (SPEC: prompt_cache_key).
     let user_id = req.get("metadata").and_then(|m| s(m, "user_id")).unwrap_or("");
-    let mut seed = serde_json::from_str::<Value>(user_id).ok().and_then(|v| s(&v, "session_id").map(String::from)).unwrap_or_default();
-    if seed.is_empty() {
-        seed = user_id.to_string();
-    }
+    let mut seed = match serde_json::from_str::<Value>(user_id) {
+        Ok(v) => s(&v, "session_id").unwrap_or("").to_string(),
+        Err(_) => user_id.to_string(),
+    };
     if seed.is_empty() {
         seed = instructions.chars().take(2000).collect();
     }

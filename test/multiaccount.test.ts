@@ -15,6 +15,7 @@ const ATP = join(import.meta.dir, "..", "rust", "target", "release", process.pla
 type Json = any;
 const seen: { account: string; model: string; session: string }[] = [];
 const rateLimited = new Set<string>(); // accounts whose /responses answers 429
+const flags = { outage: false, retryAfter: "30" };
 // gh token -> account; acct-c lacks the big model
 const ACCOUNTS: Record<string, { login: string; models: string[] }> = {
   "ghu_A": { login: "alice", models: ["big-model", "small-model"] },
@@ -70,7 +71,9 @@ beforeAll(async () => {
         const body: Json = await req.json();
         if (req.headers.get("editor-version") === null) return new Response("missing editor headers", { status: 400 });
         if (!acct.models.includes(body.model)) return Response.json({ error: { code: "model_not_supported", message: "The requested model is not supported." } }, { status: 400 });
-        if (rateLimited.has(login)) return new Response("rate limited", { status: 429, headers: { "retry-after": "30" } });
+        if (flags.outage) return new Response("upstream overloaded", { status: 503 });
+        if (JSON.stringify(body.input).includes("BAD_PARAM")) return Response.json({ error: { message: "This parameter is not supported for this request." } }, { status: 400 });
+        if (rateLimited.has(login)) return new Response("rate limited", { status: 429, headers: { "retry-after": flags.retryAfter } });
         seen.push({ account: login, model: body.model, session: body.prompt_cache_key });
         return new Response(reply(`hi from ${login}`), { headers: { "content-type": "text/event-stream" } });
       }
@@ -86,12 +89,12 @@ afterAll(() => {
   mock?.stop(true);
 });
 
-const ask = (session: string, model = "claude-opus-5-5") =>
+const ask = (session: string, model = "claude-opus-5-5", text = "hi") =>
   fetch(`${base}/v1/messages`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ model, max_tokens: 50, metadata: { user_id: JSON.stringify({ session_id: session }) }, messages: [{ role: "user", content: "hi" }] }),
-  }).then(async (r) => ({ status: r.status, body: (await r.json()) as Json }));
+    body: JSON.stringify({ model, max_tokens: 50, metadata: { user_id: JSON.stringify({ session_id: session }) }, messages: [{ role: "user", content: text }] }),
+  }).then(async (r) => ({ status: r.status, headers: r.headers, body: (await r.json()) as Json }));
 
 describe("account CLI", () => {
   test("add from stdin verifies the token and stores it", async () => {
@@ -111,6 +114,23 @@ describe("account CLI", () => {
     const list = await atp(["account", "list"]);
     for (const n of ["a", "b", "c", "d"]) expect(list.out).toMatch(new RegExp(`^${n}\\s`, "m"));
     expect(list.out).not.toContain("ghu_");
+  });
+
+  test("a malformed account store is never overwritten", async () => {
+    const other = mkdtempSync(join(tmpdir(), "atp-bad-"));
+    writeFileSync(join(other, "accounts.json"), "{ this is not json");
+    const p = Bun.spawn([ATP, "account", "add", "--token-stdin", "--name", "z"], { env: { ...env(), ATP_HOME: other }, stdin: new Blob(["ghu_A"]), stdout: "pipe", stderr: "pipe" });
+    const err = await new Response(p.stderr).text();
+    expect(await p.exited).not.toBe(0);
+    expect(err).toContain("not valid JSON");
+    expect(readFileSync(join(other, "accounts.json"), "utf8")).toBe("{ this is not json");
+  });
+
+  test("an --account selection that matches nothing fails instead of using another account", async () => {
+    const p = Bun.spawn([ATP, "serve", "--port", String(port + 1), "--account", "nobody"], { env: env(), stdout: "pipe", stderr: "pipe" });
+    const err = await new Response(p.stderr).text();
+    expect(await p.exited).not.toBe(0);
+    expect(err).toContain("matches no stored account");
   });
 
   test("remove", async () => {
@@ -153,27 +173,52 @@ describe("routing", () => {
     expect(new Set(seen.map((s) => s.account)).has("carol")).toBe(true);
   });
 
-  test("rate-limited account: the session fails over and stays on the new account", async () => {
+  test("rate-limited account: the session fails over and stays there after the first recovers", async () => {
     seen.length = 0;
     await ask("sess-failover");
     const first = seen[0]!.account;
+    flags.retryAfter = "2";
     rateLimited.add(first);
     seen.length = 0;
     const r = await ask("sess-failover");
     expect(r.status).toBe(200);
     const second = seen[0]!.account;
     expect(second).not.toBe(first);
-    rateLimited.delete(first); // even when the first account recovers, the session stays put
+    let st: Json = ((await (await fetch(`${base}/accounts`)).json()) as Json).accounts.find((x: Json) => x.login === first);
+    expect(st.healthy).toBe(false);
+    rateLimited.delete(first);
+    // Wait until the first account has really recovered, then check the session did not move back.
+    for (let i = 0; i < 40 && !st.healthy; i++) {
+      await Bun.sleep(100);
+      st = ((await (await fetch(`${base}/accounts`)).json()) as Json).accounts.find((x: Json) => x.login === first);
+    }
+    expect(st.healthy).toBe(true);
     seen.length = 0;
     for (let i = 0; i < 3; i++) await ask("sess-failover");
     expect(new Set(seen.map((s) => s.account))).toEqual(new Set([second]));
-    const a: Json = await (await fetch(`${base}/accounts`)).json();
-    const st = a.accounts.find((x: Json) => x.login === first);
-    expect(st.healthy).toBe(false);
-    expect(st.cooldownSecs).toBeGreaterThan(20);
+    flags.retryAfter = "30";
   });
 
+  test("a request error (unsupported parameter) does not disable the model", async () => {
+    const bad = await ask("sess-badparam", "claude-opus-5-5", "BAD_PARAM");
+    expect(bad.status).toBe(400);
+    const ok = await ask("sess-after-badparam");
+    expect(ok.status).toBe(200);
+    const a: Json = await (await fetch(`${base}/accounts`)).json();
+    for (const x of a.accounts.filter((x: Json) => x.login !== "carol")) expect(x.serves.opus).toBe(true);
+  });
+
+  test("an upstream outage is reported as such, not as a rate limit", async () => {
+    flags.outage = true;
+    const r = await ask("sess-outage");
+    flags.outage = false;
+    expect(r.status).toBe(503);
+    expect(r.body.error.type).not.toBe("rate_limit_error");
+  }, 30000);
+
   test("all accounts for a model limited -> 429 with retry-after", async () => {
+    // Clear cooldowns left by the outage test (a success resets an account).
+    for (let i = 0; i < 20; i++) await ask(`warm-${i}`);
     for (const l of ["alice", "bob", "dave"]) rateLimited.add(l);
     const r = await fetch(`${base}/v1/messages`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "claude-opus-5-5", max_tokens: 5, metadata: { user_id: JSON.stringify({ session_id: "all-limited" }) }, messages: [{ role: "user", content: "x" }] }) });
     expect(r.status).toBe(429);

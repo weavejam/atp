@@ -10,7 +10,7 @@ import { join, resolve } from "node:path";
 const args = Object.fromEntries(process.argv.slice(2).map((a, i, all) => a.startsWith("--") ? [a.slice(2), all[i + 1]] : []).filter((x) => x.length));
 const root = resolve(import.meta.dir);
 const runs = (args.runs ?? "main").split(",");
-const judges = (args.judges ?? "opus,astra").split(",");
+const judges: string[] = String(args.judges ?? "opus,astra").split(",");
 const parallel = Number(args.parallel ?? 6);
 const bridge = args.bridge ?? "http://127.0.0.1:4146";
 const outDir = join(root, "results", `judge-${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}`);

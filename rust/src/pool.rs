@@ -17,7 +17,11 @@ use crate::github;
 
 pub const DEFAULT_COPILOT_API: &str = "https://api.githubcopilot.com";
 const STICKY_TTL: Duration = Duration::from_secs(12 * 3600);
+const STICKY_MAX: usize = 50_000;
 const MODELS_TTL: Duration = Duration::from_secs(3600);
+const MODELS_RETRY: Duration = Duration::from_secs(60);
+const UNSUPPORTED_TTL: Duration = Duration::from_secs(3600);
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Kind {
@@ -47,7 +51,10 @@ struct Health {
     failures: u64,
     models: Option<HashSet<String>>,
     models_at: Option<Instant>,
-    unsupported: HashSet<String>,
+    models_refreshing: bool,
+    models_next_attempt: Option<Instant>,
+    /// model -> when it was found unavailable on this account (expires after UNSUPPORTED_TTL)
+    unsupported: HashMap<String, Instant>,
 }
 
 pub struct Account {
@@ -70,12 +77,33 @@ impl Drop for Lease {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FailureKind {
+    RateLimited,
+    Quota,
+    Auth,
+    ModelUnavailable,
+    Unreachable,
+}
+
 pub enum Failure {
     RateLimited(Option<Duration>),
     Quota,
     Auth,
     ModelUnavailable,
     Unreachable,
+}
+
+impl Failure {
+    pub fn kind(&self) -> FailureKind {
+        match self {
+            Failure::RateLimited(_) => FailureKind::RateLimited,
+            Failure::Quota => FailureKind::Quota,
+            Failure::Auth => FailureKind::Auth,
+            Failure::ModelUnavailable => FailureKind::ModelUnavailable,
+            Failure::Unreachable => FailureKind::Unreachable,
+        }
+    }
 }
 
 impl Account {
@@ -90,7 +118,12 @@ impl Account {
         })
     }
 
-    /// Credentials for the upstream API, refreshed when due (or when `force`).
+    pub fn same_credentials(&self, other: &Account) -> bool {
+        self.name == other.name && self.github_token == other.github_token && self.kind == other.kind
+    }
+
+    /// Credentials for the upstream API, refreshed when due (or when `force`). Bounded in time,
+    /// so a stalled GitHub call cannot hold the credential lock indefinitely.
     pub async fn credentials(&self, cfg: &Config, http: &reqwest::Client, force: bool) -> Result<Cred, String> {
         let mut slot = self.cred.lock().await;
         if let Some(c) = slot.as_ref() {
@@ -114,16 +147,17 @@ impl Account {
                 }
                 Cred { bearer: tok, base: default_base, editor_headers: false, refresh_at: Instant::now() + Duration::from_secs(600) }
             }
-            Kind::Stored => match github::exchange(http, &self.github_token).await {
-                Ok(t) => Cred {
+            Kind::Stored => match tokio::time::timeout(CONTROL_TIMEOUT, github::exchange(http, &self.github_token)).await {
+                Ok(Ok(t)) => Cred {
                     bearer: t.token,
                     base: cfg.upstream_override.clone().or(t.api).unwrap_or(default_base),
                     editor_headers: true,
                     refresh_at: Instant::now() + Duration::from_secs(t.refresh_in.saturating_sub(120).max(60)),
                 },
-                // Exchange refused or unavailable (e.g. a gh CLI token, which the exchange endpoint
-                // rejects): the GitHub token itself works as a bearer. A bad token fails at the API.
-                Err(_) => Cred { bearer: self.github_token.clone(), base: default_base, editor_headers: true, refresh_at: Instant::now() + Duration::from_secs(600) },
+                // Exchange refused (e.g. a gh CLI token, which the exchange endpoint rejects): the
+                // GitHub token itself works as a bearer; a bad token fails at the API instead.
+                Ok(Err(_)) => Cred { bearer: self.github_token.clone(), base: default_base, editor_headers: true, refresh_at: Instant::now() + Duration::from_secs(600) },
+                Err(_) => return Err("Copilot token exchange timed out".into()),
             },
         };
         *slot = Some(cred.clone());
@@ -137,13 +171,34 @@ impl Account {
     /// Some(false) only when we know this account cannot serve `model`.
     fn serves(&self, model: &str) -> Option<bool> {
         let h = self.health.lock().unwrap();
-        if h.unsupported.contains(model) {
+        if h.unsupported.get(model).map_or(false, |t| t.elapsed() < UNSUPPORTED_TTL) {
             return Some(false);
         }
         h.models.as_ref().map(|m| m.contains(model))
     }
 
     pub async fn refresh_models(&self, cfg: &Config, http: &reqwest::Client) -> Result<usize, String> {
+        let result = tokio::time::timeout(CONTROL_TIMEOUT, self.fetch_models(cfg, http)).await.unwrap_or_else(|_| Err("models: timed out".into()));
+        let mut h = self.health.lock().unwrap();
+        h.models_refreshing = false;
+        match result {
+            Ok(ids) => {
+                let n = ids.len();
+                // Fresh evidence overrides earlier "not available" verdicts for listed models.
+                h.unsupported.retain(|m, _| !ids.contains(m));
+                h.models = Some(ids);
+                h.models_at = Some(Instant::now());
+                h.models_next_attempt = None;
+                Ok(n)
+            }
+            Err(e) => {
+                h.models_next_attempt = Some(Instant::now() + MODELS_RETRY);
+                Err(e)
+            }
+        }
+    }
+
+    async fn fetch_models(&self, cfg: &Config, http: &reqwest::Client) -> Result<HashSet<String>, String> {
         let cred = self.credentials(cfg, http, false).await?;
         let mut rb = http.get(format!("{}/models", cred.base)).bearer_auth(&cred.bearer).header("copilot-integration-id", &cfg.integration_id);
         if cred.editor_headers {
@@ -154,15 +209,22 @@ impl Account {
             return Err(format!("models: HTTP {}", res.status()));
         }
         let v: Value = res.json().await.map_err(|e| e.to_string())?;
-        let ids: HashSet<String> = v["data"]
+        Ok(v["data"]
             .as_array()
             .map(|a| a.iter().filter(|m| m["supported_endpoints"].as_array().map_or(true, |e| e.iter().any(|x| x == "/responses"))).filter_map(|m| m["id"].as_str().map(String::from)).collect())
-            .unwrap_or_default();
-        let n = ids.len();
+            .unwrap_or_default())
+    }
+
+    /// Claims the right to refresh the model list now (single flight, backoff after failures).
+    fn claim_models_refresh(&self) -> bool {
         let mut h = self.health.lock().unwrap();
-        h.models = Some(ids);
-        h.models_at = Some(Instant::now());
-        Ok(n)
+        let stale = h.models_at.map_or(true, |t| t.elapsed() > MODELS_TTL);
+        let allowed = h.models_next_attempt.map_or(true, |t| Instant::now() >= t);
+        if !stale || !allowed || h.models_refreshing {
+            return false;
+        }
+        h.models_refreshing = true;
+        true
     }
 
     pub fn model_ids(&self) -> Vec<String> {
@@ -171,26 +233,36 @@ impl Account {
         v
     }
 
-    fn models_stale(&self) -> bool {
-        self.health.lock().unwrap().models_at.map_or(true, |t| t.elapsed() > MODELS_TTL)
-    }
-
+    /// Records a failure; cooldowns only ever extend (a short one never cuts a longer one short).
     pub fn note_failure(&self, f: &Failure, model: &str, detail: &str) {
         let mut h = self.health.lock().unwrap();
         h.failures += 1;
         h.last_error = Some(detail.chars().take(200).collect());
         let cool = match f {
-            Failure::RateLimited(ra) => Some(ra.unwrap_or(Duration::from_secs(60)).min(Duration::from_secs(3600))),
+            Failure::RateLimited(ra) => Some(ra.unwrap_or(Duration::from_secs(60)).min(Duration::from_secs(86_400))),
             Failure::Quota => Some(Duration::from_secs(3600)),
             Failure::Auth => Some(Duration::from_secs(600)),
             Failure::Unreachable => Some(Duration::from_secs(30)),
             Failure::ModelUnavailable => {
-                h.unsupported.insert(model.to_string());
+                h.unsupported.insert(model.to_string(), Instant::now());
                 None
             }
         };
         if let Some(d) = cool {
-            h.cooldown_until = Some(Instant::now() + d);
+            let until = Instant::now() + d;
+            h.cooldown_until = Some(h.cooldown_until.map_or(until, |cur| cur.max(until)));
+        }
+    }
+
+    /// A successful request: clears the cooldown and counts as evidence the model is served.
+    pub fn note_success(&self, model: &str) {
+        let mut h = self.health.lock().unwrap();
+        h.requests += 1;
+        h.last_error = None;
+        h.cooldown_until = None;
+        h.unsupported.remove(model);
+        if let Some(m) = h.models.as_mut() {
+            m.insert(model.to_string());
         }
     }
 
@@ -203,24 +275,21 @@ impl Account {
         if !self.login().is_empty() || self.kind != Kind::Stored {
             return;
         }
-        if let Ok(info) = github::account_info(http, &self.github_token).await {
+        if let Ok(Ok(info)) = tokio::time::timeout(CONTROL_TIMEOUT, github::account_info(http, &self.github_token)).await {
             *self.login.lock().unwrap() = info.login;
         }
-    }
-
-    pub fn note_success(&self) {
-        let mut h = self.health.lock().unwrap();
-        h.requests += 1;
-        h.last_error = None;
     }
 
     pub fn status(&self, models: &[(String, String)]) -> Value {
         let h = self.health.lock().unwrap();
         let now = Instant::now();
-        let cooldown = h.cooldown_until.filter(|t| *t > now).map(|t| (t - now).as_secs());
+        let cooldown = h.cooldown_until.filter(|t| *t > now).map(|t| ceil_secs(t - now));
         let serves: serde_json::Map<String, Value> = models
             .iter()
-            .map(|(fam, m)| (fam.clone(), if h.unsupported.contains(m) { json!(false) } else { h.models.as_ref().map_or(Value::Null, |s| json!(s.contains(m))) }))
+            .map(|(fam, m)| {
+                let v = if h.unsupported.get(m).map_or(false, |t| t.elapsed() < UNSUPPORTED_TTL) { json!(false) } else { h.models.as_ref().map_or(Value::Null, |s| json!(s.contains(m))) };
+                (fam.clone(), v)
+            })
             .collect();
         json!({
             "name": self.name, "login": self.login(),
@@ -232,9 +301,18 @@ impl Account {
     }
 }
 
+pub fn ceil_secs(d: Duration) -> u64 {
+    d.as_secs() + u64::from(d.subsec_nanos() > 0)
+}
+
+struct Sticky {
+    map: HashMap<String, (String, Instant)>,
+    last_sweep: Instant,
+}
+
 pub struct Pool {
     accounts: std::sync::RwLock<Vec<Arc<Account>>>,
-    sticky: Mutex<HashMap<String, (String, Instant)>>,
+    sticky: Mutex<Sticky>,
 }
 
 fn score(key: &str, account: &str) -> u64 {
@@ -243,7 +321,7 @@ fn score(key: &str, account: &str) -> u64 {
 
 impl Pool {
     pub fn new(accounts: Vec<Arc<Account>>) -> Pool {
-        Pool { accounts: std::sync::RwLock::new(accounts), sticky: Mutex::new(HashMap::new()) }
+        Pool { accounts: std::sync::RwLock::new(accounts), sticky: Mutex::new(Sticky { map: HashMap::new(), last_sweep: Instant::now() }) }
     }
 
     pub fn accounts(&self) -> Vec<Arc<Account>> {
@@ -253,10 +331,7 @@ impl Pool {
     /// Replaces the account set, keeping the runtime state (credentials, health) of accounts that stay.
     pub fn set_accounts(&self, fresh: Vec<Arc<Account>>) {
         let mut cur = self.accounts.write().unwrap();
-        let merged: Vec<Arc<Account>> = fresh
-            .into_iter()
-            .map(|f| cur.iter().find(|c| c.name == f.name && c.github_token == f.github_token).cloned().unwrap_or(f))
-            .collect();
+        let merged: Vec<Arc<Account>> = fresh.into_iter().map(|f| cur.iter().find(|c| c.same_credentials(&f)).cloned().unwrap_or(f)).collect();
         *cur = merged;
     }
 
@@ -268,66 +343,98 @@ impl Pool {
 
     /// Prefetches every account's model list (bounded wait), so the first requests route correctly.
     pub async fn warm_up(self: &Arc<Self>, cfg: &Config, http: &reqwest::Client) {
-        let tasks: Vec<_> = self.accounts().into_iter().map(|a| {
-            let (cfg, http) = (cfg.clone(), http.clone());
-            tokio::spawn(async move {
-                match tokio::time::timeout(Duration::from_secs(20), a.refresh_models(&cfg, &http)).await {
-                    Ok(Ok(n)) => {
-                        a.resolve_login(&http).await;
-                        eprintln!("  account {:<14} {:<22} {n} models", a.name, a.login());
+        let tasks: Vec<_> = self
+            .accounts()
+            .into_iter()
+            .map(|a| {
+                let (cfg, http) = (cfg.clone(), http.clone());
+                tokio::spawn(async move {
+                    a.health.lock().unwrap().models_refreshing = true;
+                    match a.refresh_models(&cfg, &http).await {
+                        Ok(n) => {
+                            a.resolve_login(&http).await;
+                            eprintln!("  account {:<14} {:<22} {n} models", a.name, a.login());
+                        }
+                        Err(e) => eprintln!("  account {:<14} {:<22} not ready: {e}", a.name, a.login()),
                     }
-                    Ok(Err(e)) => eprintln!("  account {:<14} {:<22} not ready: {e}", a.name, a.login()),
-                    Err(_) => eprintln!("  account {:<14} {:<22} not ready: timeout", a.name, a.login()),
-                }
+                })
             })
-        }).collect();
+            .collect();
         for t in tasks {
             let _ = t.await;
         }
     }
 
+    /// Refreshes stale model lists in the background: at most one refresh per account at a time,
+    /// and not again until MODELS_RETRY after a failure.
     pub fn refresh_stale_models(self: &Arc<Self>, cfg: &Config, http: &reqwest::Client) {
-        for a in self.accounts().iter().filter(|a| a.models_stale()) {
-            let (a, cfg, http) = (a.clone(), cfg.clone(), http.clone());
-            tokio::spawn(async move {
-                let _ = a.refresh_models(&cfg, &http).await;
-            });
+        for a in self.accounts() {
+            if a.claim_models_refresh() {
+                let (cfg, http) = (cfg.clone(), http.clone());
+                tokio::spawn(async move {
+                    let _ = a.refresh_models(&cfg, &http).await;
+                });
+            }
         }
     }
 
-    /// Picks the account for `key` (session + model), skipping `exclude`. None when every
-    /// eligible account is cooling down: Err carries the shortest remaining cooldown.
+    /// Picks the account for `key` (session + model), skipping `exclude`. Err(Some(d)) when every
+    /// account that serves the model is cooling down (d = soonest recovery); Err(None) when no
+    /// account serves it at all.
     pub fn pick(&self, key: &str, model: &str, exclude: &HashSet<String>) -> Result<Lease, Option<Duration>> {
-        let now = Instant::now();
         let all = self.accounts();
-        let eligible: Vec<&Arc<Account>> = all.iter().filter(|a| !exclude.contains(&a.name) && a.serves(model) != Some(false)).collect();
-        let healthy: Vec<&Arc<Account>> = eligible.iter().copied().filter(|a| a.healthy(now)).collect();
-        if healthy.is_empty() {
-            // Soonest recovery among every account that serves the model, including ones this
-            // request already tried (they are the ones cooling down).
-            let soonest = all.iter().filter(|a| a.serves(model) != Some(false)).filter_map(|a| a.health.lock().unwrap().cooldown_until).filter(|t| *t > now).min().map(|t| t.saturating_duration_since(now));
-            return Err(soonest);
-        }
-        // Prefer accounts known to serve the model over unknown ones.
-        let known: Vec<&Arc<Account>> = healthy.iter().copied().filter(|a| a.serves(model) == Some(true)).collect();
-        let candidates = if known.is_empty() { healthy } else { known };
         let mut sticky = self.sticky.lock().unwrap();
-        let chosen = sticky
+        let now = Instant::now();
+        let usable = |a: &Arc<Account>| !exclude.contains(&a.name) && a.serves(model) != Some(false) && a.healthy(now);
+
+        // 1. The session's current account, as long as it is usable (unknown model lists keep it).
+        let current = sticky
+            .map
             .get(key)
-            .and_then(|(name, _)| candidates.iter().find(|a| &a.name == name).copied())
-            .unwrap_or_else(|| *candidates.iter().max_by_key(|a| score(key, &a.name)).unwrap());
-        sticky.insert(key.to_string(), (chosen.name.clone(), now));
-        if sticky.len() > 10_000 {
-            sticky.retain(|_, (_, t)| t.elapsed() < STICKY_TTL);
+            .filter(|(_, t)| t.elapsed() < STICKY_TTL)
+            .and_then(|(name, _)| all.iter().find(|a| &a.name == name))
+            .filter(|a| usable(a))
+            .cloned();
+        let chosen = match current {
+            Some(a) => a,
+            None => {
+                // 2. A new choice: prefer accounts known to serve the model over unknown ones.
+                let healthy: Vec<&Arc<Account>> = all.iter().filter(|a| usable(a)).collect();
+                if healthy.is_empty() {
+                    let soonest = all
+                        .iter()
+                        .filter(|a| a.serves(model) != Some(false))
+                        .filter_map(|a| a.health.lock().unwrap().cooldown_until)
+                        .filter(|t| *t > now)
+                        .min()
+                        .map(|t| t.saturating_duration_since(now));
+                    return Err(soonest);
+                }
+                let known: Vec<&Arc<Account>> = healthy.iter().copied().filter(|a| a.serves(model) == Some(true)).collect();
+                let pool = if known.is_empty() { healthy } else { known };
+                (*pool.iter().max_by_key(|a| score(key, &a.name)).unwrap()).clone()
+            }
+        };
+        sticky.map.insert(key.to_string(), (chosen.name.clone(), now));
+        if sticky.map.len() > STICKY_MAX || (sticky.map.len() > 1000 && sticky.last_sweep.elapsed() > Duration::from_secs(60)) {
+            sticky.map.retain(|_, (_, t)| t.elapsed() < STICKY_TTL);
+            if sticky.map.len() > STICKY_MAX {
+                // Still too many live sessions: drop the least recently used half.
+                let mut ages: Vec<Instant> = sticky.map.values().map(|(_, t)| *t).collect();
+                ages.sort();
+                let cutoff = ages[ages.len() / 2];
+                sticky.map.retain(|_, (_, t)| *t >= cutoff);
+            }
+            sticky.last_sweep = Instant::now();
         }
-        drop(sticky);
         chosen.health.lock().unwrap().in_flight += 1;
-        Ok(Lease { account: chosen.clone() })
+        drop(sticky);
+        Ok(Lease { account: chosen })
     }
 
     pub fn sticky_counts(&self) -> HashMap<String, usize> {
         let mut out = HashMap::new();
-        for (name, t) in self.sticky.lock().unwrap().values() {
+        for (name, t) in self.sticky.lock().unwrap().map.values() {
             if t.elapsed() < STICKY_TTL {
                 *out.entry(name.clone()).or_insert(0) += 1;
             }
@@ -337,16 +444,26 @@ impl Pool {
 }
 
 /// Classifies an upstream error response as an account problem (fail over) or a request problem.
-pub fn classify(status: u16, body: &str, retry_after: Option<Duration>) -> Option<Failure> {
+pub fn classify(status: u16, body: &str, retry_after: Option<Duration>, model: &str) -> Option<Failure> {
     let b = body.to_lowercase();
+    let quota = b.contains("quota") || b.contains("insufficient_quota") || b.contains("usage limit");
     match status {
-        429 if b.contains("quota") && !b.contains("rate") => Some(Failure::Quota),
+        429 if quota && !b.contains("rate") => Some(Failure::Quota),
         429 => Some(Failure::RateLimited(retry_after)),
         402 => Some(Failure::Quota),
         401 => Some(Failure::Auth),
-        403 if b.contains("quota") || b.contains("exceeded") => Some(Failure::Quota),
+        403 if quota => Some(Failure::Quota),
         403 => Some(Failure::Auth),
-        400 | 404 if b.contains("model_not_supported") || b.contains("not supported") || b.contains("no model endpoints") || b.contains("model not found") || b.contains("is not available") => Some(Failure::ModelUnavailable),
+        // Only explicit model-availability signals: a generic "not supported" (e.g. an unsupported
+        // parameter) is the request's fault and must not mark the model unavailable.
+        400 | 404
+            if b.contains("model_not_supported")
+                || b.contains("no model endpoints")
+                || b.contains("model_not_found")
+                || (b.contains(&model.to_lowercase()) && (b.contains("not supported") || b.contains("not available") || b.contains("not found"))) =>
+        {
+            Some(Failure::ModelUnavailable)
+        }
         _ => None,
     }
 }
