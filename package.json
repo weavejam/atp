@@ -1,0 +1,22 @@
+{
+  "name": "copilot-claude-bridge",
+  "version": "0.1.0",
+  "description": "Run Claude Code on GitHub Copilot models: Anthropic Messages API -> Copilot OpenAI Responses API",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "bun src/main.ts",
+    "test": "NO_PROXY=127.0.0.1,localhost bun test --timeout 20000",
+    "typecheck": "tsc --noEmit -p .",
+    "compile": "bun build src/main.ts --compile --minify --outfile dist/copilot-claude-bridge"
+  },
+  "devDependencies": {
+    "@types/bun": "latest"
+  },
+  "peerDependencies": {
+    "typescript": "^5"
+  },
+  "dependencies": {
+    "js-tiktoken": "^1.0.21"
+  }
+}
