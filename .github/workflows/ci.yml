@@ -1,0 +1,85 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # weavejam runs Actions on its self-hosted runners (hosted runners are billing-blocked):
+  # see the org's self-hosted-runners notes. No `shell: bash` on Windows (WSL launcher).
+  test-linux:
+    runs-on: [self-hosted, Linux]
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: |
+          if ! command -v cargo >/dev/null && [ ! -x "$HOME/.cargo/bin/cargo" ]; then
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - name: Build atp
+        run: cargo build --release --locked --manifest-path rust/Cargo.toml
+      - name: Typecheck (Bun reference implementation, tests, eval)
+        run: bunx tsc --noEmit -p .
+      - name: Conformance (atp)
+        run: NO_PROXY=127.0.0.1,localhost BRIDGE_CMD="rust/target/release/atp serve" bun test test/conformance.test.ts --timeout 30000
+      - name: Conformance (Bun reference)
+        run: NO_PROXY=127.0.0.1,localhost bun test test/conformance.test.ts --timeout 30000
+      - name: Multi-account, Codex passthrough, local key (atp)
+        run: NO_PROXY=127.0.0.1,localhost bun test test/multiaccount.test.ts --timeout 40000
+
+  test-windows:
+    runs-on: [self-hosted, Windows]
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain (pwsh, no bash)
+        run: |
+          $cargoBin = "$env:USERPROFILE\.cargo\bin"
+          if (-not (Test-Path "$cargoBin\rustup.exe")) {
+            $init = "$env:TEMP\rustup-init.exe"
+            Invoke-WebRequest -Uri https://win.rustup.rs/x86_64 -OutFile $init
+            & $init -y --default-toolchain stable --profile minimal
+            if ($LASTEXITCODE -ne 0) { throw "rustup-init failed" }
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $cargoBin
+          & "$cargoBin\rustup.exe" default stable
+      # setup-bun symlinks bunx -> bun, which the LocalService runner account may not do (EPERM):
+      # unpack the official zip instead.
+      - name: Bun (official zip, no symlinks)
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'bun'
+          if (-not (Test-Path "$dir\bun.exe")) {
+            $zip = Join-Path $env:RUNNER_TEMP 'bun.zip'
+            Invoke-WebRequest https://github.com/oven-sh/bun/releases/latest/download/bun-windows-x64.zip -OutFile $zip
+            Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP -Force
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            Move-Item (Join-Path $env:RUNNER_TEMP 'bun-windows-x64\bun.exe') "$dir\bun.exe" -Force
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $dir
+          & "$dir\bun.exe" --version
+      - run: bun install --frozen-lockfile
+      - name: Build atp
+        run: cargo build --release --locked --manifest-path rust/Cargo.toml
+      - name: Conformance (atp)
+        run: |
+          $env:NO_PROXY = "127.0.0.1,localhost"
+          $env:BRIDGE_CMD = "rust/target/release/atp.exe serve"
+          bun test test/conformance.test.ts --timeout 30000
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Multi-account, Codex passthrough, local key (atp)
+        run: |
+          $env:NO_PROXY = "127.0.0.1,localhost"
+          bun test test/multiaccount.test.ts --timeout 40000
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

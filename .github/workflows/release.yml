@@ -1,0 +1,152 @@
+name: release
+
+# Push a tag v<version> (matching rust/Cargo.toml). Linux and Windows build and publish right away;
+# the macOS build runs whenever the self-hosted mac runner is online and then updates the release.
+# Assets go straight to the release (REST API): no Actions artifacts (the org's quota can run out).
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  version:
+    runs-on: [self-hosted, Linux]
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      release_id: ${{ steps.r.outputs.id }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          cargo_v=$(sed -nE 's/^version = "(.*)"/\1/p' rust/Cargo.toml | head -1)
+          [ "$v" = "$cargo_v" ] || { echo "::error::tag $v != rust/Cargo.toml version $cargo_v"; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - id: r
+        run: echo "id=$(bash .github/scripts/release.sh ensure "$GITHUB_REF_NAME" "$GITHUB_SHA")" >> "$GITHUB_OUTPUT"
+
+  build-linux:
+    needs: version
+    runs-on: [self-hosted, Linux]
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: |
+          if ! command -v cargo >/dev/null && [ ! -x "$HOME/.cargo/bin/cargo" ]; then
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build and upload
+        run: |
+          cargo build --release --locked --manifest-path rust/Cargo.toml
+          target="$(uname -m)-unknown-linux-gnu"
+          mkdir -p out stage && cp rust/target/release/atp README.md stage/
+          ./stage/atp --version
+          f="out/atp-${{ needs.version.outputs.version }}-$target.tar.gz"
+          tar -C stage -czf "$f" atp README.md
+          bash .github/scripts/release.sh upload "${{ needs.version.outputs.release_id }}" "$f"
+
+  build-windows:
+    needs: version
+    runs-on: [self-hosted, Windows]
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain (pwsh, no bash)
+        run: |
+          $cargoBin = "$env:USERPROFILE\.cargo\bin"
+          if (-not (Test-Path "$cargoBin\rustup.exe")) {
+            $init = "$env:TEMP\rustup-init.exe"
+            Invoke-WebRequest -Uri https://win.rustup.rs/x86_64 -OutFile $init
+            & $init -y --default-toolchain stable --profile minimal
+            if ($LASTEXITCODE -ne 0) { throw "rustup-init failed" }
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $cargoBin
+          & "$cargoBin\rustup.exe" default stable
+      - name: Build and upload
+        run: |
+          cargo build --release --locked --manifest-path rust/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force out, stage | Out-Null
+          Copy-Item rust/target/release/atp.exe, README.md stage/
+          & ./stage/atp.exe --version
+          $name = "atp-${{ needs.version.outputs.version }}-x86_64-pc-windows-msvc.zip"
+          Compress-Archive -Path stage/* -DestinationPath "out/$name"
+          $h = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' }
+          $id = '${{ needs.version.outputs.release_id }}'
+          $api = "https://api.github.com/repos/$env:GITHUB_REPOSITORY"
+          (Invoke-RestMethod "$api/releases/$id/assets?per_page=100" -Headers $h) | Where-Object name -eq $name | ForEach-Object { Invoke-RestMethod -Method Delete "$api/releases/assets/$($_.id)" -Headers $h }
+          Invoke-RestMethod -Method Post -Headers $h -ContentType 'application/octet-stream' -InFile "out/$name" "https://uploads.github.com/repos/$env:GITHUB_REPOSITORY/releases/$id/assets?name=$name" | Out-Null
+          "uploaded $name"
+
+  publish:
+    needs: [version, build-linux, build-windows]
+    runs-on: [self-hosted, Linux]
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash .github/scripts/release.sh finalize "${{ needs.version.outputs.release_id }}" "$GITHUB_REF_NAME"
+
+  build-macos:
+    needs: version
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 90
+    env:
+      # The mac runner has no direct egress: everything goes through its reverse-tunnel proxy.
+      HTTP_PROXY: http://127.0.0.1:3128
+      HTTPS_PROXY: http://127.0.0.1:3128
+      NO_PROXY: localhost,127.0.0.1
+    steps:
+      - name: Wait for the reverse-tunnel proxy
+        run: |
+          for i in $(seq 1 12); do
+            if curl -fsS -o /dev/null --max-time 8 -x "$HTTPS_PROXY" https://github.com; then echo "proxy OK ($i)"; exit 0; fi
+            sleep 5
+          done
+          echo "::error::proxy $HTTPS_PROXY unreachable"; exit 1
+      - uses: actions/checkout@v4
+      - name: Rust toolchain (both macOS targets)
+        run: |
+          if [ ! -x "$HOME/.cargo/bin/rustup" ]; then
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustup" target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Build universal binary
+        run: |
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --manifest-path rust/Cargo.toml --target "$t"
+          done
+          mkdir -p stage out
+          lipo -create -output stage/atp rust/target/aarch64-apple-darwin/release/atp rust/target/x86_64-apple-darwin/release/atp
+          lipo -info stage/atp
+          ./stage/atp --version
+      - name: Sign and notarize (Developer ID, Suzhou Zhishi Miaoyan, QTKH7M6UMC)
+        id: sign
+        env:
+          APPLE_DEVELOPER_ID_APP_P12: ${{ secrets.APPLE_DEVELOPER_ID_APP_P12 }}
+          APPLE_DEVELOPER_ID_APP_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_APP_P12_PASSWORD }}
+          APPLE_NOTARY_API_KEY_P8: ${{ secrets.APPLE_NOTARY_API_KEY_P8 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        run: bash .github/scripts/macos-sign.sh stage/atp
+      - name: Package, upload, update the release
+        run: |
+          cp README.md stage/
+          f="out/atp-${{ needs.version.outputs.version }}-universal-apple-darwin.zip"
+          (cd stage && ditto -c -k --sequesterRsrc . "../$f")
+          bash .github/scripts/release.sh upload "${{ needs.version.outputs.release_id }}" "$f"
+          signed="${{ steps.sign.outputs.signed }}"; notarized="${{ steps.sign.outputs.notarized }}"
+          if [ "$signed" = true ] && [ "$notarized" = true ]; then state="universal (Apple silicon + Intel), signed and notarized (Developer ID: Suzhou Zhishi Miaoyan Software Technology Co., Ltd)"
+          elif [ "$signed" = true ]; then state="universal, signed (Developer ID: Suzhou Zhishi Miaoyan Software Technology Co., Ltd), notarization pending"
+          else state="universal, NOT signed"; fi
+          bash .github/scripts/release.sh finalize "${{ needs.version.outputs.release_id }}" "$GITHUB_REF_NAME" "$state"
