@@ -1,0 +1,188 @@
+name: release
+
+# Push a tag v<version> (matching rust/Cargo.toml) to publish; run manually for a draft.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version without the v (creates a draft release v<version>)"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  VERSION: ${{ inputs.version || '' }}
+
+jobs:
+  version:
+    runs-on: [self-hosted, Linux]
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: |
+          v="${VERSION:-${GITHUB_REF_NAME#v}}"
+          cargo_v=$(sed -nE 's/^version = "(.*)"/\1/p' rust/Cargo.toml | head -1)
+          [ "$v" = "$cargo_v" ] || { echo "::error::tag/input version $v != rust/Cargo.toml version $cargo_v"; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+  build-linux:
+    needs: version
+    runs-on: [self-hosted, Linux]
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: |
+          if ! command -v cargo >/dev/null && [ ! -x "$HOME/.cargo/bin/cargo" ]; then
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build
+        run: |
+          cargo build --release --locked --manifest-path rust/Cargo.toml
+          target="$(uname -m)-unknown-linux-gnu"
+          mkdir -p out stage && cp rust/target/release/atp stage/atp && cp README.md stage/
+          tar -C stage -czf "out/atp-${{ needs.version.outputs.version }}-$target.tar.gz" atp README.md
+          ./stage/atp --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: out/*
+
+  build-windows:
+    needs: version
+    runs-on: [self-hosted, Windows]
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain (pwsh, no bash)
+        run: |
+          $cargoBin = "$env:USERPROFILE\.cargo\bin"
+          if (-not (Test-Path "$cargoBin\rustup.exe")) {
+            $init = "$env:TEMP\rustup-init.exe"
+            Invoke-WebRequest -Uri https://win.rustup.rs/x86_64 -OutFile $init
+            & $init -y --default-toolchain stable --profile minimal
+            if ($LASTEXITCODE -ne 0) { throw "rustup-init failed" }
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $cargoBin
+          & "$cargoBin\rustup.exe" default stable
+      - name: Build
+        run: |
+          cargo build --release --locked --manifest-path rust/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force out, stage | Out-Null
+          Copy-Item rust/target/release/atp.exe stage/; Copy-Item README.md stage/
+          Compress-Archive -Path stage/* -DestinationPath "out/atp-${{ needs.version.outputs.version }}-x86_64-pc-windows-msvc.zip"
+          ./stage/atp.exe --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: out/*
+
+  build-macos:
+    needs: version
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 90
+    env:
+      # The mac runner has no direct egress: everything goes through its reverse-tunnel proxy.
+      # Uppercase only (Actions env keys are case-insensitive); cargo/curl/git honor these.
+      HTTP_PROXY: http://127.0.0.1:3128
+      HTTPS_PROXY: http://127.0.0.1:3128
+      NO_PROXY: localhost,127.0.0.1
+    steps:
+      - name: Wait for the reverse-tunnel proxy
+        run: |
+          for i in $(seq 1 12); do
+            if curl -fsS -o /dev/null --max-time 8 -x "$HTTPS_PROXY" https://github.com; then echo "proxy OK ($i)"; exit 0; fi
+            sleep 5
+          done
+          echo "::error::proxy $HTTPS_PROXY unreachable"; exit 1
+      - uses: actions/checkout@v4
+      - name: Rust toolchain (both macOS targets)
+        run: |
+          if [ ! -x "$HOME/.cargo/bin/rustup" ]; then
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustup" target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Build universal binary
+        run: |
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --manifest-path rust/Cargo.toml --target "$t"
+          done
+          mkdir -p stage out
+          lipo -create -output stage/atp rust/target/aarch64-apple-darwin/release/atp rust/target/x86_64-apple-darwin/release/atp
+          lipo -info stage/atp
+          ./stage/atp --version
+      - name: Sign and notarize (Developer ID, Suzhou Zhishi Miaoyan, QTKH7M6UMC)
+        id: sign
+        env:
+          APPLE_DEVELOPER_ID_APP_P12: ${{ secrets.APPLE_DEVELOPER_ID_APP_P12 }}
+          APPLE_DEVELOPER_ID_APP_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_APP_P12_PASSWORD }}
+          APPLE_NOTARY_API_KEY_P8: ${{ secrets.APPLE_NOTARY_API_KEY_P8 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        run: bash .github/scripts/macos-sign.sh stage/atp
+      - name: Package
+        run: |
+          cp README.md stage/
+          (cd stage && ditto -c -k --sequesterRsrc . "../out/atp-${{ needs.version.outputs.version }}-universal-apple-darwin.zip")
+          echo "signed=${{ steps.sign.outputs.signed }} notarized=${{ steps.sign.outputs.notarized }}" > out/macos-signing.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: out/*
+
+  publish:
+    needs: [version, build-linux, build-windows, build-macos]
+    runs-on: [self-hosted, Linux]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums and notes
+        run: |
+          v=${{ needs.version.outputs.version }}
+          signing=$(cat dist/macos-signing.txt); rm dist/macos-signing.txt
+          (cd dist && sha256sum atp-* > SHA256SUMS)
+          cat > notes.md <<EOF
+          ## Install
+
+          **macOS / Linux**
+          \`\`\`sh
+          gh api -H "Accept: application/vnd.github.raw" repos/${{ github.repository }}/contents/install.sh | sh
+          \`\`\`
+
+          **Windows (PowerShell)**
+          \`\`\`powershell
+          gh api -H "Accept: application/vnd.github.raw" repos/${{ github.repository }}/contents/install.ps1 | Out-String | iex
+          \`\`\`
+
+          The installers download this release with \`gh\` (works while the repository is private) and put \`atp\` in
+          \`~/.local/bin\` (macOS/Linux) or \`%LOCALAPPDATA%\\atp\\bin\` (Windows, added to your PATH).
+          Then: \`atp claude\`, \`atp codex\`, or \`atp setup codex\` for the ChatGPT/Codex desktop app.
+
+          macOS build: universal (Apple silicon + Intel), $signing (Developer ID: Suzhou Zhishi Miaoyan Software Technology Co., Ltd).
+
+          ## Files
+          $(cd dist && ls -1 atp-* | sed 's/^/- /')
+          EOF
+          cat notes.md
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=${{ needs.version.outputs.version }}
+          draft=""; [ "${{ github.event_name }}" = "workflow_dispatch" ] && draft="--draft"
+          gh release create "v$v" dist/* --repo "${{ github.repository }}" --title "atp $v" --notes-file notes.md --target "${{ github.sha }}" $draft

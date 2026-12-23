@@ -12,11 +12,45 @@ reference implementation; both pass the same black-box test suite.
 > Pooling seats of several people, or a company seat, is a terms-of-service and
 > policy question: check before relying on it.
 
-## atp
+## Install
+
+Releases ship for macOS (universal binary, Developer ID–signed and notarized),
+Windows x64 and Linux x86_64. The installers use `gh`, which also works while
+this repository is private:
 
 ```sh
-cd rust && cargo build --release      # -> rust/target/release/atp(.exe); put it on PATH
+# macOS / Linux  ->  ~/.local/bin/atp
+gh api -H "Accept: application/vnd.github.raw" repos/weavejam/atp/contents/install.sh | sh
+```
 
+```powershell
+# Windows  ->  %LOCALAPPDATA%\atp\bin\atp.exe (added to your user PATH)
+gh api -H "Accept: application/vnd.github.raw" repos/weavejam/atp/contents/install.ps1 | Out-String | iex
+```
+
+`ATP_VERSION=0.2.0` pins a version. From source: `cargo build --release --manifest-path rust/Cargo.toml`.
+
+## atp
+
+**No setup needed.** With no stored accounts, atp uses the GitHub logins already on
+the machine:
+
+- Copilot CLI (read from the OS credential store);
+- the VS Code Copilot extension;
+- every `gh` CLI user;
+- `COPILOT_GITHUB_TOKEN` / `GH_TOKEN` / `GITHUB_TOKEN`.
+
+It verifies each with GitHub and keeps one token per login. `atp account discover` shows
+what it found, and `--import` stores those logins. Set `ATP_AUTO_DISCOVER=0` to turn this off.
+
+```sh
+atp claude                            # starts the proxy if needed, runs Claude Code through it
+atp claude -p "fix the tests" --model claude-haiku-5-5   # any claude arguments pass through
+atp codex                             # OpenAI Codex CLI through the same proxy (model: the opus mapping)
+atp codex exec --approve-for-me "..." # any codex arguments pass through
+atp setup codex [--undo]              # once: Codex CLI + ChatGPT/Codex desktop app use atp by default
+
+atp account discover [--import]       # logins found on this machine
 atp account add                       # GitHub device flow (Copilot's OAuth app)
 atp account add --from-gh example-user          # reuse a gh CLI login
 echo ghu_xxx | atp account add --token-stdin --name work
@@ -24,10 +58,22 @@ atp account import ~/.copilot/accounts/tokens.json   # {"name": "ghu_..."} pool 
 atp account list [--check]            # --check: plan and premium requests left, from GitHub
 atp account remove work
 
-atp claude                            # starts the proxy if needed, runs claude through it
-atp claude -p "fix the tests" --model claude-haiku-5-5   # any claude arguments pass through
+atp token                             # the local key (credential helper; starts the proxy if needed)
 atp status | atp stop | atp models [--account NAME] | atp serve
 ```
+
+**Credentials stay in atp.** The proxy listens only on localhost and requires a local key,
+which `atp token` prints. Clients get the key by running `atp token` themselves, as a
+credential helper, so no client configuration ever contains a token:
+
+| Client | Credential helper setting |
+|---|---|
+| Claude Code | `apiKeyHelper` (in the settings file that `atp claude` writes) |
+| Codex CLI | `[model_providers.atp.auth] command` (per run in `atp codex`) |
+| ChatGPT / Codex desktop app | the same Codex setting, written once into `~/.codex/config.toml` by `atp setup codex` |
+
+`atp token` also starts the proxy if it isn't running, so the desktop app needs nothing else
+running. Set `ATP_AUTH=off` to drop the key check (tests).
 
 **Choosing accounts per run.** Leading proxy options of `atp claude` go to the
 proxy, and the rest (or everything after `--`) goes to claude:
