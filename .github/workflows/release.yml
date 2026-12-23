@@ -1,34 +1,34 @@
 name: release
 
-# Push a tag v<version> (matching rust/Cargo.toml) to publish; run manually for a draft.
+# Push a tag v<version> (matching rust/Cargo.toml). Linux and Windows build and publish right away;
+# the macOS build runs whenever the self-hosted mac runner is online and then updates the release.
+# Assets go straight to the release (REST API): no Actions artifacts (the org's quota can run out).
 on:
   push:
     tags: ["v*"]
-  workflow_dispatch:
-    inputs:
-      version:
-        description: "Version without the v (creates a draft release v<version>)"
-        required: true
 
 permissions:
   contents: write
 
 env:
-  VERSION: ${{ inputs.version || '' }}
+  GH_TOKEN: ${{ github.token }}
 
 jobs:
   version:
     runs-on: [self-hosted, Linux]
     outputs:
       version: ${{ steps.v.outputs.version }}
+      release_id: ${{ steps.r.outputs.id }}
     steps:
       - uses: actions/checkout@v4
       - id: v
         run: |
-          v="${VERSION:-${GITHUB_REF_NAME#v}}"
+          v="${GITHUB_REF_NAME#v}"
           cargo_v=$(sed -nE 's/^version = "(.*)"/\1/p' rust/Cargo.toml | head -1)
-          [ "$v" = "$cargo_v" ] || { echo "::error::tag/input version $v != rust/Cargo.toml version $cargo_v"; exit 1; }
+          [ "$v" = "$cargo_v" ] || { echo "::error::tag $v != rust/Cargo.toml version $cargo_v"; exit 1; }
           echo "version=$v" >> "$GITHUB_OUTPUT"
+      - id: r
+        run: echo "id=$(bash .github/scripts/release.sh ensure "$GITHUB_REF_NAME" "$GITHUB_SHA")" >> "$GITHUB_OUTPUT"
 
   build-linux:
     needs: version
@@ -42,17 +42,15 @@ jobs:
             curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
           fi
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-      - name: Build
+      - name: Build and upload
         run: |
           cargo build --release --locked --manifest-path rust/Cargo.toml
           target="$(uname -m)-unknown-linux-gnu"
-          mkdir -p out stage && cp rust/target/release/atp stage/atp && cp README.md stage/
-          tar -C stage -czf "out/atp-${{ needs.version.outputs.version }}-$target.tar.gz" atp README.md
+          mkdir -p out stage && cp rust/target/release/atp README.md stage/
           ./stage/atp --version
-      - uses: actions/upload-artifact@v4
-        with:
-          name: linux
-          path: out/*
+          f="out/atp-${{ needs.version.outputs.version }}-$target.tar.gz"
+          tar -C stage -czf "$f" atp README.md
+          bash .github/scripts/release.sh upload "${{ needs.version.outputs.release_id }}" "$f"
 
   build-windows:
     needs: version
@@ -74,18 +72,28 @@ jobs:
           }
           Add-Content -Path $env:GITHUB_PATH -Value $cargoBin
           & "$cargoBin\rustup.exe" default stable
-      - name: Build
+      - name: Build and upload
         run: |
           cargo build --release --locked --manifest-path rust/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force out, stage | Out-Null
-          Copy-Item rust/target/release/atp.exe stage/; Copy-Item README.md stage/
-          Compress-Archive -Path stage/* -DestinationPath "out/atp-${{ needs.version.outputs.version }}-x86_64-pc-windows-msvc.zip"
-          ./stage/atp.exe --version
-      - uses: actions/upload-artifact@v4
-        with:
-          name: windows
-          path: out/*
+          Copy-Item rust/target/release/atp.exe, README.md stage/
+          & ./stage/atp.exe --version
+          $name = "atp-${{ needs.version.outputs.version }}-x86_64-pc-windows-msvc.zip"
+          Compress-Archive -Path stage/* -DestinationPath "out/$name"
+          $h = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' }
+          $id = '${{ needs.version.outputs.release_id }}'
+          $api = "https://api.github.com/repos/$env:GITHUB_REPOSITORY"
+          (Invoke-RestMethod "$api/releases/$id/assets?per_page=100" -Headers $h) | Where-Object name -eq $name | ForEach-Object { Invoke-RestMethod -Method Delete "$api/releases/assets/$($_.id)" -Headers $h }
+          Invoke-RestMethod -Method Post -Headers $h -ContentType 'application/octet-stream' -InFile "out/$name" "https://uploads.github.com/repos/$env:GITHUB_REPOSITORY/releases/$id/assets?name=$name" | Out-Null
+          "uploaded $name"
+
+  publish:
+    needs: [version, build-linux, build-windows]
+    runs-on: [self-hosted, Linux]
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash .github/scripts/release.sh finalize "${{ needs.version.outputs.release_id }}" "$GITHUB_REF_NAME"
 
   build-macos:
     needs: version
@@ -93,7 +101,6 @@ jobs:
     timeout-minutes: 90
     env:
       # The mac runner has no direct egress: everything goes through its reverse-tunnel proxy.
-      # Uppercase only (Actions env keys are case-insensitive); cargo/curl/git honor these.
       HTTP_PROXY: http://127.0.0.1:3128
       HTTPS_PROXY: http://127.0.0.1:3128
       NO_PROXY: localhost,127.0.0.1
@@ -132,57 +139,14 @@ jobs:
           APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
         run: bash .github/scripts/macos-sign.sh stage/atp
-      - name: Package
+      - name: Package, upload, update the release
         run: |
           cp README.md stage/
-          (cd stage && ditto -c -k --sequesterRsrc . "../out/atp-${{ needs.version.outputs.version }}-universal-apple-darwin.zip")
-          echo "signed=${{ steps.sign.outputs.signed }} notarized=${{ steps.sign.outputs.notarized }}" > out/macos-signing.txt
-      - uses: actions/upload-artifact@v4
-        with:
-          name: macos
-          path: out/*
-
-  publish:
-    needs: [version, build-linux, build-windows, build-macos]
-    runs-on: [self-hosted, Linux]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          path: dist
-          merge-multiple: true
-      - name: Checksums and notes
-        run: |
-          v=${{ needs.version.outputs.version }}
-          signing=$(cat dist/macos-signing.txt); rm dist/macos-signing.txt
-          (cd dist && sha256sum atp-* > SHA256SUMS)
-          cat > notes.md <<EOF
-          ## Install
-
-          **macOS / Linux**
-          \`\`\`sh
-          gh api -H "Accept: application/vnd.github.raw" repos/${{ github.repository }}/contents/install.sh | sh
-          \`\`\`
-
-          **Windows (PowerShell)**
-          \`\`\`powershell
-          gh api -H "Accept: application/vnd.github.raw" repos/${{ github.repository }}/contents/install.ps1 | Out-String | iex
-          \`\`\`
-
-          The installers download this release with \`gh\` (works while the repository is private) and put \`atp\` in
-          \`~/.local/bin\` (macOS/Linux) or \`%LOCALAPPDATA%\\atp\\bin\` (Windows, added to your PATH).
-          Then: \`atp claude\`, \`atp codex\`, or \`atp setup codex\` for the ChatGPT/Codex desktop app.
-
-          macOS build: universal (Apple silicon + Intel), $signing (Developer ID: Suzhou Zhishi Miaoyan Software Technology Co., Ltd).
-
-          ## Files
-          $(cd dist && ls -1 atp-* | sed 's/^/- /')
-          EOF
-          cat notes.md
-      - name: Create release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          v=${{ needs.version.outputs.version }}
-          draft=""; [ "${{ github.event_name }}" = "workflow_dispatch" ] && draft="--draft"
-          gh release create "v$v" dist/* --repo "${{ github.repository }}" --title "atp $v" --notes-file notes.md --target "${{ github.sha }}" $draft
+          f="out/atp-${{ needs.version.outputs.version }}-universal-apple-darwin.zip"
+          (cd stage && ditto -c -k --sequesterRsrc . "../$f")
+          bash .github/scripts/release.sh upload "${{ needs.version.outputs.release_id }}" "$f"
+          signed="${{ steps.sign.outputs.signed }}"; notarized="${{ steps.sign.outputs.notarized }}"
+          if [ "$signed" = true ] && [ "$notarized" = true ]; then state="universal (Apple silicon + Intel), signed and notarized (Developer ID: Suzhou Zhishi Miaoyan Software Technology Co., Ltd)"
+          elif [ "$signed" = true ]; then state="universal, signed (Developer ID: Suzhou Zhishi Miaoyan Software Technology Co., Ltd), notarization pending"
+          else state="universal, NOT signed"; fi
+          bash .github/scripts/release.sh finalize "${{ needs.version.outputs.release_id }}" "$GITHUB_REF_NAME" "$state"
