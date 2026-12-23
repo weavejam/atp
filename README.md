@@ -28,7 +28,17 @@ gh api -H "Accept: application/vnd.github.raw" repos/weavejam/atp/contents/insta
 gh api -H "Accept: application/vnd.github.raw" repos/weavejam/atp/contents/install.ps1 | Out-String | iex
 ```
 
-`ATP_VERSION=0.2.1` pins a version. From source: `cargo build --release --manifest-path rust/Cargo.toml`.
+`ATP_VERSION=0.2.2` pins a version. From source: `cargo build --release --manifest-path rust/Cargo.toml`.
+
+Or system-wide packages from the [release](https://github.com/weavejam/atp/releases) (admin rights; use
+either these or the installers above, not both):
+
+```sh
+# Windows: C:\Program Files\atp, on the system PATH; uninstall in Settings -> Apps
+gh release download --repo weavejam/atp --pattern '*.msi' && msiexec /i atp-0.2.2-x86_64-pc-windows-msvc.msi
+# Debian / Ubuntu: /usr/bin/atp
+gh release download --repo weavejam/atp --pattern '*.deb' && sudo apt install ./atp-0.2.2-amd64.deb
+```
 
 ## atp
 

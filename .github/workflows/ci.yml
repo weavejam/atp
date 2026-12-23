@@ -35,6 +35,12 @@ jobs:
         run: NO_PROXY=127.0.0.1,localhost bun test test/conformance.test.ts --timeout 30000
       - name: Multi-account, Codex passthrough, local key (atp)
         run: NO_PROXY=127.0.0.1,localhost bun test test/multiaccount.test.ts --timeout 40000
+      - name: Package (.deb)
+        run: |
+          v=$(sed -nE 's/^version = "(.*)"/\1/p' rust/Cargo.toml | head -1)
+          deb=$(bash packaging/linux/build-deb.sh "$v" rust/target/release/atp out)
+          dpkg-deb --info "$deb"
+          x=$(mktemp -d) && dpkg-deb -x "$deb" "$x" && "$x/usr/bin/atp" --version
 
   test-windows:
     runs-on: [self-hosted, Windows]
@@ -83,3 +89,7 @@ jobs:
           $env:NO_PROXY = "127.0.0.1,localhost"
           bun test test/multiaccount.test.ts --timeout 40000
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package (.msi)
+        run: |
+          $v = (Select-String -Path rust/Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          & ./packaging/windows/build-msi.ps1 -Version $v -Exe rust/target/release/atp.exe -OutDir out

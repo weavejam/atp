@@ -50,7 +50,10 @@ jobs:
           ./stage/atp --version
           f="out/atp-${{ needs.version.outputs.version }}-$target.tar.gz"
           tar -C stage -czf "$f" atp README.md
-          bash .github/scripts/release.sh upload "${{ needs.version.outputs.release_id }}" "$f"
+          deb=$(bash packaging/linux/build-deb.sh "${{ needs.version.outputs.version }}" rust/target/release/atp out)
+          dpkg-deb --info "$deb"
+          x=$(mktemp -d) && dpkg-deb -x "$deb" "$x" && "$x/usr/bin/atp" --version
+          bash .github/scripts/release.sh upload "${{ needs.version.outputs.release_id }}" "$f" "$deb"
 
   build-windows:
     needs: version
@@ -79,14 +82,19 @@ jobs:
           New-Item -ItemType Directory -Force out, stage | Out-Null
           Copy-Item rust/target/release/atp.exe, README.md stage/
           & ./stage/atp.exe --version
-          $name = "atp-${{ needs.version.outputs.version }}-x86_64-pc-windows-msvc.zip"
-          Compress-Archive -Path stage/* -DestinationPath "out/$name"
+          $v = '${{ needs.version.outputs.version }}'
+          $zip = "atp-$v-x86_64-pc-windows-msvc.zip"
+          Compress-Archive -Path stage/* -DestinationPath "out/$zip"
+          & ./packaging/windows/build-msi.ps1 -Version $v -Exe rust/target/release/atp.exe -OutDir out
           $h = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' }
           $id = '${{ needs.version.outputs.release_id }}'
           $api = "https://api.github.com/repos/$env:GITHUB_REPOSITORY"
-          (Invoke-RestMethod "$api/releases/$id/assets?per_page=100" -Headers $h) | Where-Object name -eq $name | ForEach-Object { Invoke-RestMethod -Method Delete "$api/releases/assets/$($_.id)" -Headers $h }
-          Invoke-RestMethod -Method Post -Headers $h -ContentType 'application/octet-stream' -InFile "out/$name" "https://uploads.github.com/repos/$env:GITHUB_REPOSITORY/releases/$id/assets?name=$name" | Out-Null
-          "uploaded $name"
+          $existing = Invoke-RestMethod "$api/releases/$id/assets?per_page=100" -Headers $h
+          foreach ($name in @($zip, "atp-$v-x86_64-pc-windows-msvc.msi")) {
+            $existing | Where-Object name -eq $name | ForEach-Object { Invoke-RestMethod -Method Delete "$api/releases/assets/$($_.id)" -Headers $h }
+            Invoke-RestMethod -Method Post -Headers $h -ContentType 'application/octet-stream' -InFile "out/$name" "https://uploads.github.com/repos/$env:GITHUB_REPOSITORY/releases/$id/assets?name=$name" | Out-Null
+            "uploaded $name"
+          }
 
   publish:
     needs: [version, build-linux, build-windows]
