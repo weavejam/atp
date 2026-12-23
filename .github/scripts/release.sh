@@ -48,7 +48,7 @@ finalize)
 		curl -fsSL "${auth[@]}" -H "Accept: application/octet-stream" -o "$work/$name" "$api/releases/assets/$aid"
 	done <"$work/assets"
 	(cd "$work" && sha256sum atp-* >SHA256SUMS)
-	"$0" upload "$id" "$work/SHA256SUMS"
+	bash "$0" upload "$id" "$work/SHA256SUMS"
 	# Keep the macOS line from the current notes unless the macOS job reports a new state.
 	if [[ -z $mac ]]; then
 		mac=$(curl -fsS "${auth[@]}" "$api/releases/$id" | j "next((l for l in (d.get('body') or '').splitlines() if l.startswith('macOS build:')), '')")
