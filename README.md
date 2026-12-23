@@ -28,7 +28,7 @@ gh api -H "Accept: application/vnd.github.raw" repos/weavejam/atp/contents/insta
 gh api -H "Accept: application/vnd.github.raw" repos/weavejam/atp/contents/install.ps1 | Out-String | iex
 ```
 
-`ATP_VERSION=0.2.0` pins a version. From source: `cargo build --release --manifest-path rust/Cargo.toml`.
+`ATP_VERSION=0.2.1` pins a version. From source: `cargo build --release --manifest-path rust/Cargo.toml`.
 
 ## atp
 

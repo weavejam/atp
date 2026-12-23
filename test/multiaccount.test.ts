@@ -265,6 +265,11 @@ describe("routing", () => {
     expect(m.data.map((d: Json) => d.id).sort()).toEqual(["big-model", "small-model"]);
   });
 
+  test("Codex: /v1/models?client_version= answers in Codex's catalog format", async () => {
+    const m: Json = await (await fetch(`${base}/v1/models?client_version=0.179.0`)).json();
+    expect(m).toEqual({ models: [] });
+  });
+
   test("status and stop", async () => {
     const st = Bun.spawn([ATP, "status"], { env: env({ ATP_PORT: String(port) }), stdout: "pipe" });
     const out = await new Response(st.stdout).text();

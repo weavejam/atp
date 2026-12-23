@@ -481,6 +481,13 @@ fn openai_error_with(status: u16, message: &str, retry_after: Option<String>) ->
     json_response(code, &json!({ "error": { "message": message.chars().take(2000).collect::<String>(), "type": kind, "code": status } }), &extra)
 }
 
+/// Codex asks for `/models?client_version=…` and expects its own catalog format
+/// (`{"models": [ModelInfo…]}`), not the OpenAI list. An empty catalog is a valid answer: Codex
+/// keeps its bundled model metadata (shell, apply_patch, truncation…) and uses the configured model.
+fn is_codex_catalog_request(uri: &Uri) -> bool {
+    uri.query().is_some_and(|q| q.split('&').any(|kv| kv.starts_with("client_version=")))
+}
+
 /// OpenAI-style model list: the union of what the accounts serve through /responses.
 fn models_list(app: &App) -> Value {
     let mut ids: Vec<String> = app.pool.accounts().iter().flat_map(|a| a.model_ids()).collect();
@@ -522,7 +529,8 @@ async fn dispatch(State(app): State<Arc<App>>, method: Method, uri: Uri, headers
         return responses_passthrough(app, &headers, body).await;
     }
     if method == Method::GET && path.ends_with("/v1/models") {
-        return json_response(StatusCode::OK, &models_list(&app), &[]);
+        let list = if is_codex_catalog_request(&uri) { json!({ "models": [] }) } else { models_list(&app) };
+        return json_response(StatusCode::OK, &list, &[]);
     }
     if method == Method::POST && path.ends_with("/v1/messages") {
         return messages(app, body).await;

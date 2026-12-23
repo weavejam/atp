@@ -502,10 +502,12 @@ fn spawn_background_server(cfg: &Config) -> Result<(), String> {
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
-        // CreateProcess passes every inheritable handle to the child. If atp's own stdin/stdout/stderr
-        // are pipes (e.g. `atp claude -p ... | grep`), the long-lived server would keep them open and the
-        // reader would never see EOF. Make them non-inheritable just for this spawn.
-        let _guard = win::NoInheritStdio::new();
+        // CreateProcess passes every inheritable handle to the child, not just stdio. If atp's caller
+        // handed it pipes (`atp claude -p ... | grep`, or Codex running `atp token` with its own output
+        // pipe inheritable), the long-lived server would keep them open and the reader would never see
+        // EOF. Make every handle non-inheritable for this spawn; std duplicates the log/NUL handles
+        // it passes as stdio itself.
+        let _guard = win::NoInheritHandles::new();
         return cmd.spawn().map(|_| ()).map_err(|e| e.to_string());
     }
     #[cfg(not(windows))]
@@ -516,44 +518,37 @@ fn spawn_background_server(cfg: &Config) -> Result<(), String> {
 mod win {
     use std::ffi::c_void;
     extern "system" {
-        fn GetStdHandle(n: u32) -> *mut c_void;
         fn GetHandleInformation(h: *mut c_void, flags: *mut u32) -> i32;
         fn SetHandleInformation(h: *mut c_void, mask: u32, flags: u32) -> i32;
     }
     const HANDLE_FLAG_INHERIT: u32 = 1;
-    const STD_HANDLES: [u32; 3] = [-10i32 as u32, -11i32 as u32, -12i32 as u32];
+    /// Kernel handle values are multiples of 4; a small CLI process stays far below this.
+    const MAX_HANDLE: usize = 1 << 16;
 
-    /// Clears HANDLE_FLAG_INHERIT on the std handles; restores the previous flags on drop.
-    pub struct NoInheritStdio(Vec<(*mut c_void, u32)>);
+    /// Clears HANDLE_FLAG_INHERIT on every handle of the process; restores it on drop.
+    pub struct NoInheritHandles(Vec<*mut c_void>);
 
-    impl NoInheritStdio {
+    impl NoInheritHandles {
         pub fn new() -> Self {
-            let mut saved = vec![];
-            for id in STD_HANDLES {
+            let mut cleared = vec![];
+            for v in (4..MAX_HANDLE).step_by(4) {
+                let h = v as *mut c_void;
+                let mut flags = 0u32;
                 unsafe {
-                    let h = GetStdHandle(id);
-                    if h.is_null() || h as isize == -1 {
-                        continue;
-                    }
-                    if saved.iter().any(|(seen, _)| *seen == h) {
-                        continue; // stdout and stderr can be the same handle
-                    }
-                    let mut flags = 0u32;
-                    if GetHandleInformation(h, &mut flags) != 0 {
-                        saved.push((h, flags & HANDLE_FLAG_INHERIT));
-                        SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+                    if GetHandleInformation(h, &mut flags) != 0 && flags & HANDLE_FLAG_INHERIT != 0 && SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0) != 0 {
+                        cleared.push(h);
                     }
                 }
             }
-            NoInheritStdio(saved)
+            NoInheritHandles(cleared)
         }
     }
 
-    impl Drop for NoInheritStdio {
+    impl Drop for NoInheritHandles {
         fn drop(&mut self) {
-            for (h, flag) in &self.0 {
+            for h in &self.0 {
                 unsafe {
-                    SetHandleInformation(*h, HANDLE_FLAG_INHERIT, *flag);
+                    SetHandleInformation(*h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
                 }
             }
         }
