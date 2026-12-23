@@ -122,7 +122,7 @@ beforeAll(async () => {
   // process.execPath, not "bun": on Windows `bun` may be a shim whose kill leaves bun.exe running.
   const cmd = process.env.BRIDGE_CMD ? process.env.BRIDGE_CMD.split(" ") : [process.execPath, "src/main.ts"];
   bridge = Bun.spawn(cmd, {
-    env: { ...process.env, PORT: String(port), COPILOT_HOST: `http://127.0.0.1:${upstream.port}`, COPILOT_TOKEN: "test-token", USAGE_LOG: `${tmpdir()}/ccb-test-usage-${port}.jsonl`, DEBUG_LOG: process.env.TEST_DEBUG_LOG ?? "", PING_MS: "500", UPSTREAM_RETRIES: "2" },
+    env: { ...process.env, PORT: String(port), COPILOT_HOST: `http://127.0.0.1:${upstream.port}`, COPILOT_TOKEN: "test-token", USAGE_LOG: `${tmpdir()}/ccb-test-usage-${port}.jsonl`, ATP_AUTH: "off", DEBUG_LOG: process.env.TEST_DEBUG_LOG ?? "", PING_MS: "500", UPSTREAM_RETRIES: "2" },
     stdout: "ignore", stderr: "inherit",
   });
   base = `http://127.0.0.1:${port}`;

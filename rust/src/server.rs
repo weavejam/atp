@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::extract::State;
-use axum::http::{HeaderValue, Method, Response, StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderValue, Method, Response, StatusCode, Uri};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, Notify};
@@ -14,11 +14,13 @@ use crate::codec::now_iso;
 use crate::config::Config;
 use crate::github;
 use crate::pool::{ceil_secs, classify, Failure, FailureKind, Lease, Pool};
-use crate::request::{translate_request, Translated};
+use crate::request::translate_request;
 use crate::response::{collect_message, sse_frame, SseParser, Translator};
 use crate::{tokens, usage};
 
 pub struct App {
+    /// The local key clients must present (None when ATP_AUTH=off).
+    pub local_key: Option<String>,
     pub cfg: Config,
     pub pool: Arc<Pool>,
     pub http: reqwest::Client,
@@ -106,13 +108,13 @@ struct UpstreamError {
 
 /// Sends the request on the session's account, failing over to other accounts when an account
 /// is rate limited, out of quota, unauthorized or lacks the model.
-async fn call_upstream(app: &App, t: &Translated) -> Result<(reqwest::Response, Lease), UpstreamError> {
-    let key = format!("{}|{}", t.session, t.upstream_model);
+async fn call_upstream(app: &App, session: &str, model: &str, body: &str) -> Result<(reqwest::Response, Lease), UpstreamError> {
+    let key = format!("{session}|{model}");
     let mut exclude: HashSet<String> = HashSet::new();
     let mut last_err: Option<(FailureKind, UpstreamError)> = None;
     app.pool.refresh_stale_models(&app.cfg, &app.http);
     loop {
-        let lease = match app.pool.pick(&key, &t.upstream_model, &exclude) {
+        let lease = match app.pool.pick(&key, model, &exclude) {
             Ok(l) => l,
             Err(soonest) => {
                 // Nothing left to try. If this request itself just failed with an upstream
@@ -129,7 +131,7 @@ async fn call_upstream(app: &App, t: &Translated) -> Result<(reqwest::Response, 
                         text: "all Copilot accounts that serve this model are rate limited or cooling down".into(),
                         retry_after: Some(ceil_secs(d).max(1).to_string()),
                     },
-                    None => UpstreamError { status: 503, text: format!("no Copilot account serves model {}", t.upstream_model), retry_after: None },
+                    None => UpstreamError { status: 503, text: format!("no Copilot account serves model {}", model), retry_after: None },
                 });
             }
         };
@@ -151,7 +153,7 @@ async fn call_upstream(app: &App, t: &Translated) -> Result<(reqwest::Response, 
             if cred.editor_headers {
                 rb = rb.header("editor-version", github::EDITOR_VERSION).header("editor-plugin-version", github::PLUGIN_VERSION).header("openai-intent", "conversation-agent");
             }
-            match rb.body(t.body.to_string()).send().await {
+            match rb.body(body.to_owned()).send().await {
                 Ok(r) if r.status().is_success() => break Ok(r),
                 Ok(r) => {
                     let st = r.status().as_u16();
@@ -159,7 +161,7 @@ async fn call_upstream(app: &App, t: &Translated) -> Result<(reqwest::Response, 
                     let ra_hdr = r.headers().get("retry-after").and_then(|v| v.to_str().ok()).map(String::from);
                     let text_needed = st == 403 || st == 400 || st == 404 || st == 429;
                     let (text, r) = if text_needed { (r.text().await.unwrap_or_default(), None) } else { (String::new(), Some(r)) };
-                    let classified = classify(st, &text, ra, &t.upstream_model);
+                    let classified = classify(st, &text, ra, model);
                     // Auth trouble (401, non-quota 403): refresh the credentials once and retry.
                     if (st == 401 || matches!(classified, Some(Failure::Auth))) && !refreshed {
                         refreshed = true;
@@ -171,7 +173,7 @@ async fn call_upstream(app: &App, t: &Translated) -> Result<(reqwest::Response, 
                     let alternatives = {
                         let mut ex = exclude.clone();
                         ex.insert(acct.name.clone());
-                        app.pool.has_candidate(&t.upstream_model, &ex)
+                        app.pool.has_candidate(model, &ex)
                     };
                     // Transient trouble with no other account to go to: wait briefly and retry here.
                     // Longer waits go back to the client as 429 + retry-after (Claude Code backs off).
@@ -180,7 +182,7 @@ async fn call_upstream(app: &App, t: &Translated) -> Result<(reqwest::Response, 
                     if transient && !alternatives && attempt < app.cfg.retries && wait <= Duration::from_secs(5) {
                         if st == 429 {
                             // Publish the cooldown now so concurrent requests see it; a success clears it.
-                            acct.note_failure(&Failure::RateLimited(Some(wait)), &t.upstream_model, &format!("HTTP 429 {text}"));
+                            acct.note_failure(&Failure::RateLimited(Some(wait)), model, &format!("HTTP 429 {text}"));
                         }
                         debug(app, json!({ "kind": "retry", "account": acct.name, "status": st, "attempt": attempt, "waitMs": wait.as_millis() as u64 }));
                         drop(r);
@@ -190,7 +192,7 @@ async fn call_upstream(app: &App, t: &Translated) -> Result<(reqwest::Response, 
                     }
                     let text = match r { Some(r) => r.text().await.unwrap_or_default(), None => text };
                     let err = UpstreamError { status: st, text: text.clone(), retry_after: ra_hdr };
-                    match classified.or_else(|| classify(st, &text, ra, &t.upstream_model)) {
+                    match classified.or_else(|| classify(st, &text, ra, model)) {
                         Some(f) => break Err((f, err)),
                         None if st >= 500 => break Err((Failure::Unreachable, err)),
                         None => return Err(err), // the request itself is at fault: no failover
@@ -208,11 +210,11 @@ async fn call_upstream(app: &App, t: &Translated) -> Result<(reqwest::Response, 
         };
         match outcome {
             Ok(res) => {
-                acct.note_success(&t.upstream_model);
+                acct.note_success(model);
                 return Ok((res, lease));
             }
             Err((failure, err)) => {
-                acct.note_failure(&failure, &t.upstream_model, &format!("HTTP {} {}", err.status, err.text));
+                acct.note_failure(&failure, model, &format!("HTTP {} {}", err.status, err.text));
                 debug(app, json!({ "kind": "failover", "account": acct.name, "status": err.status, "text": err.text.chars().take(300).collect::<String>() }));
                 exclude.insert(acct.name.clone());
                 last_err = Some((failure.kind(), err));
@@ -267,7 +269,7 @@ async fn messages(app: Arc<App>, body: Bytes) -> Response<Body> {
         "effort": t.body["reasoning"]["effort"], "webSearch": t.web_search,
     }));
 
-    let (upstream, lease) = match call_upstream(&app, &t).await {
+    let (upstream, lease) = match call_upstream(&app, &t.session, &t.upstream_model, &t.body.to_string()).await {
         Ok(x) => x,
         Err(e) => {
             debug(&app, json!({ "kind": "http_error", "status": e.status, "text": e.text.chars().take(800).collect::<String>() }));
@@ -394,6 +396,107 @@ async fn pump(app: Arc<App>, upstream: reqwest::Response, mut tr: Translator, bo
     drop(lease);
 }
 
+/// Codex (and any OpenAI Responses client): the request already speaks Copilot's protocol, so it
+/// is forwarded as is — with the same account selection, stickiness and failover.
+async fn responses_passthrough(app: Arc<App>, headers: &HeaderMap, body: Bytes) -> Response<Body> {
+    let started = Instant::now();
+    let mut payload: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return openai_error(400, &format!("invalid JSON: {e}")),
+    };
+    let model = payload["model"].as_str().unwrap_or("").to_string();
+    if model.is_empty() {
+        return openai_error(400, "missing model");
+    }
+    // Stickiness key: Codex sends prompt_cache_key (its conversation id); fall back to headers.
+    let session = payload["prompt_cache_key"]
+        .as_str()
+        .map(String::from)
+        .or_else(|| ["session_id", "conversation_id", "x-session-id"].iter().find_map(|h| headers.get(*h).and_then(|v| v.to_str().ok()).map(String::from)))
+        .unwrap_or_else(|| crate::codec::short_hash(&payload["instructions"].to_string(), 32));
+    let stream = payload["stream"].as_bool().unwrap_or(false);
+    if payload.get("store").is_none() {
+        payload["store"] = json!(false);
+    }
+    debug(&app, json!({ "kind": "req", "api": "responses", "model": model, "stream": stream, "session": crate::codec::short_hash(&session, 12) }));
+    let (upstream, lease) = match call_upstream(&app, &session, &model, &payload.to_string()).await {
+        Ok(x) => x,
+        Err(e) => {
+            usage::record(&app.cfg, &json!({ "t": now_iso(), "api": "responses", "clientModel": model, "upstreamModel": model, "session": crate::codec::short_hash(&session, 12), "usage": zero_usage(), "stop": "error", "ms": started.elapsed().as_millis() as u64, "error": e.status.to_string() }));
+            return openai_error_with(e.status, &e.text, e.retry_after);
+        }
+    };
+    let account = lease.account.name.clone();
+    let content_type = upstream.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("application/json").to_string();
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(64);
+    let app2 = app.clone();
+    let sess = crate::codec::short_hash(&session, 12);
+    tokio::spawn(async move {
+        // Forward bytes unchanged; watch them for the final usage, stop when the client leaves.
+        let _lease = lease;
+        let mut parser = SseParser::default();
+        let mut usage_v = zero_usage();
+        let mut error: Option<String> = None;
+        let mut bytes = upstream.bytes_stream();
+        loop {
+            tokio::select! {
+                _ = tx.closed() => { error = Some("client aborted".into()); break; }
+                chunk = bytes.next() => match chunk {
+                    Some(Ok(b)) => {
+                        for ev in parser.push(&b).into_iter().flatten() {
+                            if matches!(ev["type"].as_str(), Some("response.completed" | "response.incomplete")) {
+                                usage_v = ev["response"]["usage"].clone();
+                            }
+                        }
+                        if tx.send(Ok(b)).await.is_err() { error = Some("client aborted".into()); break; }
+                    }
+                    Some(Err(e)) => { error = Some(e.to_string()); break; }
+                    None => break,
+                }
+            }
+        }
+        drop(bytes);
+        let mut rec = json!({ "t": now_iso(), "api": "responses", "clientModel": model, "upstreamModel": model, "account": account, "session": sess, "usage": usage_v, "stop": if error.is_some() { "error" } else { "end" }, "ms": started.elapsed().as_millis() as u64 });
+        if let Some(e) = error {
+            rec["error"] = json!(e);
+        }
+        usage::record(&app2.cfg, &rec);
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", if stream { "text/event-stream".to_string() } else { content_type })
+        .header("cache-control", "no-cache")
+        .body(Body::from_stream(ReceiverStream::new(rx)))
+        .unwrap()
+}
+
+fn openai_error(status: u16, message: &str) -> Response<Body> {
+    openai_error_with(status, message, None)
+}
+
+fn openai_error_with(status: u16, message: &str, retry_after: Option<String>) -> Response<Body> {
+    let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+    let kind = if status == 429 { "rate_limit_exceeded" } else if status < 500 { "invalid_request_error" } else { "server_error" };
+    let extra: Vec<(&str, String)> = retry_after.map(|r| vec![("retry-after", r)]).unwrap_or_default();
+    json_response(code, &json!({ "error": { "message": message.chars().take(2000).collect::<String>(), "type": kind, "code": status } }), &extra)
+}
+
+/// OpenAI-style model list: the union of what the accounts serve through /responses.
+fn models_list(app: &App) -> Value {
+    let mut ids: Vec<String> = app.pool.accounts().iter().flat_map(|a| a.model_ids()).collect();
+    ids.sort();
+    ids.dedup();
+    json!({ "object": "list", "data": ids.into_iter().map(|id| json!({ "id": id, "object": "model", "owned_by": "github-copilot" })).collect::<Vec<_>>() })
+}
+
+/// Requests must carry the local key (`atp token`) as a bearer token or x-api-key.
+fn authorized(app: &App, headers: &HeaderMap) -> bool {
+    let Some(expected) = &app.local_key else { return true };
+    let bearer = headers.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")));
+    let api_key = headers.get("x-api-key").and_then(|v| v.to_str().ok());
+    bearer == Some(expected.as_str()) || api_key == Some(expected.as_str())
+}
+
 fn accounts_status(app: &App) -> Value {
     let sticky = app.pool.sticky_counts();
     let list: Vec<Value> = app
@@ -409,8 +512,18 @@ fn accounts_status(app: &App) -> Value {
     json!({ "accounts": list })
 }
 
-async fn dispatch(State(app): State<Arc<App>>, method: Method, uri: Uri, body: Bytes) -> Response<Body> {
+async fn dispatch(State(app): State<Arc<App>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Response<Body> {
     let path = uri.path();
+    let protected = path.starts_with("/v1/") || matches!(path, "/accounts" | "/reload" | "/shutdown" | "/usage");
+    if protected && !authorized(&app, &headers) {
+        return error_response(401, "missing or wrong local key: run `atp token` (clients started by atp get it automatically)", &[]);
+    }
+    if method == Method::POST && path.ends_with("/v1/responses") {
+        return responses_passthrough(app, &headers, body).await;
+    }
+    if method == Method::GET && path.ends_with("/v1/models") {
+        return json_response(StatusCode::OK, &models_list(&app), &[]);
+    }
     if method == Method::POST && path.ends_with("/v1/messages") {
         return messages(app, body).await;
     }
@@ -434,7 +547,7 @@ async fn dispatch(State(app): State<Arc<App>>, method: Method, uri: Uri, body: B
     if method == Method::POST && path == "/reload" {
         // A store read error keeps the current accounts; a selection that now matches nothing
         // leaves this instance without accounts (never another account).
-        let fresh = match crate::build_accounts(&app.cfg) {
+        let fresh = match crate::build_accounts(&app.cfg).await {
             Ok(f) => f,
             Err(e) => return error_response(500, &format!("reload failed, accounts unchanged: {e}"), &[]),
         };
@@ -460,7 +573,8 @@ pub async fn serve(cfg: Config, pool: Arc<Pool>) -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(&addr).await.map_err(|e| format!("cannot listen on {addr}: {e}"))?;
     let models: Vec<String> = cfg.models.iter().map(|(k, v)| format!("{k}={v}")).collect();
     println!("atp {} on http://{addr} -> {}  accounts={}  map={}", env!("CARGO_PKG_VERSION"), cfg.upstream_label(), pool.accounts().len(), models.join(","));
-    let app = Arc::new(App { cfg, pool, http, shutdown: Notify::new() });
+    let local_key = if cfg.auth_required { Some(crate::store::local_key()?) } else { None };
+    let app = Arc::new(App { local_key, cfg, pool, http, shutdown: Notify::new() });
     let warm = app.clone();
     tokio::spawn(async move { warm.pool.warm_up(&warm.cfg, &warm.http).await });
     // Claude Code requests with long histories, images or PDFs easily exceed axum's 2 MB default.

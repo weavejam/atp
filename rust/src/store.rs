@@ -133,3 +133,31 @@ pub fn remove_account(name: &str) -> Result<bool, String> {
 pub fn load_config_file() -> Value {
     fs::read_to_string(path("config.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}))
 }
+
+/// The local API key clients present to the proxy (`atp token` prints it). Created on first use,
+/// readable only by the current user; GitHub tokens never leave atp.
+pub fn local_key() -> Result<String, String> {
+    let p = path("local-key");
+    if let Ok(k) = fs::read_to_string(&p) {
+        let k = k.trim().to_string();
+        if k.len() >= 32 {
+            return Ok(k);
+        }
+    }
+    fs::create_dir_all(home_dir()).map_err(|e| e.to_string())?;
+    let key = format!("atp-{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+    let tmp = path(&format!("local-key.{}.tmp", std::process::id()));
+    fs::write(&tmp, &key).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    // Another process may have created it meanwhile: keep the first one.
+    if p.exists() {
+        let _ = fs::remove_file(&tmp);
+        return fs::read_to_string(&p).map(|k| k.trim().to_string()).map_err(|e| e.to_string());
+    }
+    fs::rename(&tmp, &p).map_err(|e| e.to_string())?;
+    Ok(key)
+}

@@ -27,6 +27,8 @@ pub struct Config {
     /// Identifies a proxy configuration ("default", or a hash of its serve options).
     pub instance: String,
     pub models_overridden: bool,
+    /// Require the local key (atp token) on API requests; ATP_AUTH=off disables (tests).
+    pub auth_required: bool,
     /// Whether the port came from PORT / ATP_PORT / --port / config.json (else: instance default).
     pub port_explicit: bool,
 }
@@ -66,6 +68,7 @@ impl Config {
             port: explicit_port.unwrap_or(4142),
             port_explicit: explicit_port.is_some(),
             models_overridden: var("MODEL_MAP").is_some(),
+            auth_required: var("ATP_AUTH").map_or(true, |v| v != "off"),
             host: var("BIND").or_else(|| fstr("bind")).unwrap_or_else(|| "127.0.0.1".into()),
             upstream_override: var("COPILOT_HOST").or_else(|| fstr("upstream")).map(|s| s.trim_end_matches('/').to_string()),
             gh_user: var("GH_USER").unwrap_or_default(),
@@ -158,4 +161,11 @@ pub fn parse_tokens(spec: &str) -> Vec<(String, String)> {
             _ => (format!("token-{}", i + 1), s.to_string()),
         })
         .collect()
+}
+
+impl Config {
+    /// The port of the uncustomized (default) instance: the configured port, else 4142.
+    pub fn instance_port_default(&self) -> u16 {
+        if self.port_explicit { self.port } else { 4142 }
+    }
 }

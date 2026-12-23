@@ -41,7 +41,7 @@ function reply(text: string) {
 }
 
 function env(extra: Record<string, string> = {}) {
-  return { ...process.env, ATP_HOME: home, ATP_GITHUB_API: `http://127.0.0.1:${mock.port}/gh`, ATP_GITHUB_WEB: `http://127.0.0.1:${mock.port}/web`, USAGE_LOG: "", COPILOT_TOKEN: "", COPILOT_HOST: "", MODEL_MAP: JSON.stringify({ opus: "big-model", haiku: "small-model" }), PING_MS: "500", ...extra };
+  return { ...process.env, ATP_HOME: home, ATP_GITHUB_API: `http://127.0.0.1:${mock.port}/gh`, ATP_GITHUB_WEB: `http://127.0.0.1:${mock.port}/web`, USAGE_LOG: "", COPILOT_TOKEN: "", COPILOT_HOST: "", MODEL_MAP: JSON.stringify({ opus: "big-model", haiku: "small-model" }), PING_MS: "500", ATP_AUTH: "off", ...extra };
 }
 
 async function atp(args: string[], stdin?: string) {
@@ -238,6 +238,33 @@ describe("routing", () => {
     throw new Error("account e not loaded");
   });
 
+  test("Codex: /v1/responses passes through, sticky by prompt_cache_key", async () => {
+    seen.length = 0;
+    const call = () =>
+      fetch(`${base}/v1/responses`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "big-model", stream: true, prompt_cache_key: "codex-conv-1", input: [{ role: "user", content: [{ type: "input_text", text: "hi" }] }] }),
+      });
+    for (let i = 0; i < 4; i++) {
+      const r = await call();
+      expect(r.status).toBe(200);
+      const text = await r.text();
+      expect(text).toContain("response.output_text.delta"); // upstream events, unchanged
+      expect(text).toContain("response.completed");
+    }
+    expect(seen.length).toBe(4);
+    expect(new Set(seen.map((s) => s.account)).size).toBe(1);
+    expect(seen[0]!.session).toBe("codex-conv-1"); // forwarded as is
+    expect(seen.every((s) => s.account !== "carol")).toBe(true); // carol lacks big-model
+  });
+
+  test("Codex: /v1/models lists what the accounts serve", async () => {
+    const m: Json = await (await fetch(`${base}/v1/models`)).json();
+    expect(m.object).toBe("list");
+    expect(m.data.map((d: Json) => d.id).sort()).toEqual(["big-model", "small-model"]);
+  });
+
   test("status and stop", async () => {
     const st = Bun.spawn([ATP, "status"], { env: env({ ATP_PORT: String(port) }), stdout: "pipe" });
     const out = await new Response(st.stdout).text();
@@ -246,5 +273,33 @@ describe("routing", () => {
     const stop = Bun.spawn([ATP, "stop"], { env: env({ ATP_PORT: String(port) }), stdout: "pipe" });
     expect(await new Response(stop.stdout).text()).toContain("stopped");
     await server!.exited;
+  });
+});
+
+describe("local key", () => {
+  test("API requests need the key that `atp token` prints", async () => {
+    const authPort = port + 7;
+    const authEnv = { ...env(), ATP_AUTH: "" }; // auth on
+    const srv = Bun.spawn([ATP, "serve", "--port", String(authPort)], { env: authEnv, stdout: "ignore", stderr: "ignore" });
+    try {
+      const url = `http://127.0.0.1:${authPort}`;
+      for (let i = 0; i < 50; i++) {
+        try { if ((await fetch(`${url}/health`)).ok) break; } catch {}
+        await Bun.sleep(100);
+      }
+      const body = JSON.stringify({ model: "claude-haiku-5-5", max_tokens: 5, messages: [{ role: "user", content: "hi" }] });
+      const anon = await fetch(`${url}/v1/messages`, { method: "POST", headers: { "content-type": "application/json" }, body });
+      expect(anon.status).toBe(401);
+      const tok = Bun.spawn([ATP, "token", "--no-start"], { env: authEnv, stdout: "pipe" });
+      const key = (await new Response(tok.stdout).text()).trim();
+      expect(key.startsWith("atp-")).toBe(true);
+      const ok = await fetch(`${url}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "x-api-key": key }, body });
+      expect(ok.status).toBe(200);
+      const bearer = await fetch(`${url}/v1/models`, { headers: { authorization: `Bearer ${key}` } });
+      expect(bearer.status).toBe(200);
+      expect((await fetch(`${url}/health`)).status).toBe(200); // health stays open
+    } finally {
+      srv.kill();
+    }
   });
 });

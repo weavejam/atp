@@ -1,6 +1,7 @@
 //! atp — run Claude Code on GitHub Copilot models, with one or more Copilot accounts.
 mod codec;
 mod config;
+mod discover;
 mod github;
 mod pool;
 mod request;
@@ -58,6 +59,28 @@ enum Cmd {
         #[arg(allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Start the matching proxy instance if needed and run OpenAI's `codex` CLI through it.
+    /// Same leading proxy options as `atp claude`; the model defaults to the opus mapping.
+    #[command(trailing_var_arg = true, disable_help_flag = true)]
+    Codex {
+        #[arg(allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Print the local key clients use to talk to the proxy (a credential helper for Claude Code's
+    /// apiKeyHelper and Codex's auth.command). Starts the default proxy if it is not running.
+    Token {
+        /// Do not start the proxy
+        #[arg(long)]
+        no_start: bool,
+    },
+    /// Configure a client once to use atp through the credential helper (no tokens in its settings)
+    Setup {
+        #[arg(value_enum)]
+        target: SetupTarget,
+        /// Undo a previous setup
+        #[arg(long)]
+        undo: bool,
+    },
     /// Manage Copilot accounts
     #[command(subcommand)]
     Account(AccountCmd),
@@ -70,6 +93,12 @@ enum Cmd {
         #[arg(long)]
         account: Option<String>,
     },
+}
+
+#[derive(clap::ValueEnum, Clone, Debug)]
+enum SetupTarget {
+    /// ~/.codex/config.toml, read by Codex CLI and the ChatGPT/Codex desktop app
+    Codex,
 }
 
 #[derive(Subcommand)]
@@ -100,13 +129,20 @@ enum AccountCmd {
     },
     /// Remove an account
     Remove { name: String },
+    /// Find GitHub logins already on this machine (Copilot CLI, VS Code Copilot, gh CLI, env)
+    Discover {
+        /// Store the usable ones as accounts
+        #[arg(long)]
+        import: bool,
+    },
 }
 
 /// Accounts the proxy serves: COPILOT_TOKEN (single, static), else stored accounts, else the gh CLI.
 /// The accounts an instance serves. An explicit --account selection is never widened: if it
-/// matches nothing the result is empty (no silent fallback to another account). Only an
-/// unconfigured setup (no tokens, no stored accounts, no filter) uses the GitHub CLI's login.
-pub fn build_accounts(cfg: &Config) -> Result<Vec<Arc<Account>>, String> {
+/// matches nothing the result is empty (no silent fallback to another account). An unconfigured
+/// setup (no tokens, no stored accounts, no filter) uses the logins already on this machine
+/// (Copilot CLI, VS Code Copilot, gh CLI, env), unless ATP_AUTO_DISCOVER=0.
+pub async fn build_accounts(cfg: &Config) -> Result<Vec<Arc<Account>>, String> {
     if !cfg.static_token.is_empty() {
         return Ok(vec![Account::new("static", "", Kind::Static, &cfg.static_token)]);
     }
@@ -119,15 +155,33 @@ pub fn build_accounts(cfg: &Config) -> Result<Vec<Arc<Account>>, String> {
         return Ok(stored.iter().map(|a| Account::new(&a.name, &a.login, Kind::Stored, &a.github_token)).collect());
     }
     if stored.is_empty() {
+        if std::env::var("ATP_AUTO_DISCOVER").map_or(true, |v| v != "0") {
+            return Ok(auto_discovered().await);
+        }
         return Ok(vec![Account::new("gh", &cfg.gh_user, Kind::GhCli(cfg.gh_user.clone()), "")]);
     }
     Ok(stored.iter().map(|a| Account::new(&a.name, &a.login, Kind::Stored, &a.github_token)).collect())
 }
 
-/// Accounts for starting a server: like build_accounts, but an explicit selection that matches
-/// nothing is an error.
-fn startup_accounts(cfg: &Config) -> Vec<Arc<Account>> {
-    let accounts = build_accounts(cfg).unwrap_or_else(|e| fail(e));
+/// Usable local logins as in-memory accounts (nothing is written to disk).
+async fn auto_discovered() -> Vec<Arc<Account>> {
+    let outcomes = discover::verify(&http(), discover::candidates().await).await;
+    let mut accounts = vec![];
+    for o in outcomes {
+        if let discover::Outcome::Usable(v) = o {
+            eprintln!("atp: using local login {} ({}, {})", v.login, v.found.source, v.plan);
+            accounts.push(Account::new(&v.login, &v.login, Kind::Stored, &v.found.token));
+        }
+    }
+    accounts
+}
+
+/// Accounts for starting a server: like build_accounts, but an empty result is an error.
+async fn startup_accounts(cfg: &Config) -> Vec<Arc<Account>> {
+    let accounts = build_accounts(cfg).await.unwrap_or_else(|e| fail(e));
+    if accounts.is_empty() && cfg.account_filter.is_empty() {
+        fail("no Copilot account: nothing stored and no usable local login found (Copilot CLI, VS Code Copilot, gh). Sign in with: atp account add");
+    }
     if accounts.is_empty() {
         let known: Vec<String> = store::load_accounts().unwrap_or_default().into_iter().map(|a| a.name).collect();
         fail(format!("--account {} matches no stored account (stored: {})", cfg.account_filter.join(","), if known.is_empty() { "none".into() } else { known.join(", ") }));
@@ -220,7 +274,13 @@ fn http() -> reqwest::Client {
 
 /// Loopback client: never through an HTTP proxy.
 fn local_http() -> reqwest::Client {
-    reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(10)).build().expect("http client")
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Ok(key) = store::local_key() {
+        if let Ok(v) = reqwest::header::HeaderValue::from_str(&format!("Bearer {key}")) {
+            headers.insert(reqwest::header::AUTHORIZATION, v);
+        }
+    }
+    reqwest::Client::builder().no_proxy().default_headers(headers).timeout(Duration::from_secs(10)).build().expect("http client")
 }
 
 fn base_url(cfg: &Config) -> String {
@@ -280,6 +340,42 @@ async fn add_account(name: Option<String>, token_stdin: bool, from_gh: Option<St
         info.premium_remaining.map(|r| format!(", {r:.0} premium requests left")).unwrap_or_default()
     );
     reload_if_running(&Config::load()).await;
+}
+
+async fn discover_accounts(import: bool) {
+    let stored: Vec<String> = store::load_accounts().unwrap_or_else(|e| fail(e)).into_iter().map(|a| a.login).collect();
+    let outcomes = discover::verify(&http(), discover::candidates().await).await;
+    if outcomes.is_empty() {
+        println!("no local GitHub logins found (Copilot CLI, VS Code Copilot, gh CLI, COPILOT_GITHUB_TOKEN/GH_TOKEN/GITHUB_TOKEN)");
+        return;
+    }
+    println!("{:<14} {:<24} {:<44} {}", "SOURCE", "LOGIN", "PLAN / PREMIUM LEFT", "STATUS");
+    let mut imported = 0;
+    for o in outcomes {
+        match o {
+            discover::Outcome::Usable(v) => {
+                let plan = format!("{} / {}", v.plan, v.premium_remaining.map(|r| format!("{r:.0}")).unwrap_or("-".into()));
+                let status = if stored.contains(&v.login) {
+                    "already stored".to_string()
+                } else if import {
+                    store::upsert_account(&v.login, &v.login, &v.found.token, &format!("discover:{}", v.found.source)).unwrap_or_else(|e| fail(e));
+                    imported += 1;
+                    "imported".to_string()
+                } else {
+                    "usable".to_string()
+                };
+                println!("{:<14} {:<24} {:<44} {}", v.found.source, v.login, plan, status);
+            }
+            discover::Outcome::Duplicate(f, login) => println!("{:<14} {:<24} {:<44} {}", f.source, login, "", "same login as above"),
+            discover::Outcome::Rejected(f, e) => println!("{:<14} {:<24} {:<44} rejected: {}", f.source, f.login_hint, "", e.chars().take(80).collect::<String>()),
+        }
+    }
+    if import {
+        println!("imported {imported}");
+        reload_if_running(&Config::load()).await;
+    } else {
+        println!("\nWith no stored accounts, atp uses these automatically. To store them: atp account discover --import");
+    }
 }
 
 async fn import_accounts(file: PathBuf, only: Vec<String>) {
@@ -369,7 +465,7 @@ async fn status(opts: ServeOpts) {
 async fn models(account: Option<String>) {
     let cfg = Config::load();
     let http = http();
-    for a in build_accounts(&cfg).unwrap_or_else(|e| fail(e)).into_iter().filter(|a| account.as_ref().map_or(true, |n| &a.name == n)) {
+    for a in build_accounts(&cfg).await.unwrap_or_else(|e| fail(e)).into_iter().filter(|a| account.as_ref().map_or(true, |n| &a.name == n)) {
         match a.refresh_models(&cfg, &http).await {
             Ok(_) => println!("{}: {}", a.name, a.model_ids().join(", ")),
             Err(e) => println!("{}: ERROR {e}", a.name),
@@ -464,10 +560,19 @@ mod win {
     }
 }
 
+/// `"<path to atp>" token --no-start`: the credential-helper command clients run.
+fn token_command() -> String {
+    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "atp".into());
+    format!("\"{exe}\" token --no-start")
+}
+
 fn claude_settings(cfg: &Config, no_proxy: &str) -> Value {
-    json!({ "env": {
+    json!({ "apiKeyHelper": token_command(), "env": {
         "ANTHROPIC_BASE_URL": base_url(cfg),
-        "ANTHROPIC_AUTH_TOKEN": "atp",
+        // Empty: an ANTHROPIC_AUTH_TOKEN / API key from the user's own settings would win over
+        // apiKeyHelper and be sent to atp instead of the local key.
+        "ANTHROPIC_AUTH_TOKEN": "",
+        "ANTHROPIC_API_KEY": "",
         "ANTHROPIC_MODEL": "claude-opus-5-5[1m]",
         "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-5-5[1m]",
         "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-5-5[1m]",
@@ -487,13 +592,16 @@ async fn instance_on_port(cfg: &Config) -> Option<String> {
     Some(h["instance"].as_str().unwrap_or("default").to_string())
 }
 
-async fn run_claude(raw: Vec<String>) {
-    let (opts, args) = split_claude_args(raw);
-    let mut cfg = instance_config(&opts);
+/// Finds or starts the proxy instance for these options; returns its config (with the port).
+async fn ensure_instance(opts: &ServeOpts) -> Config {
+    let mut cfg = instance_config(opts);
     let located = locate_instance(&cfg).await.unwrap_or_else(|e| fail(e));
     if let Located::Vacant(p) = located {
         cfg.port = p;
-        startup_accounts(&cfg); // fail here, with a clear message, rather than in the background
+        // An explicit --account selection that matches nothing fails here, not in the background.
+        if !cfg.account_filter.is_empty() {
+            startup_accounts(&cfg).await;
+        }
         spawn_background_server(&cfg).unwrap_or_else(|e| fail(format!("cannot start the proxy: {e}")));
         let mut up = false;
         for _ in 0..75 {
@@ -509,34 +617,180 @@ async fn run_claude(raw: Vec<String>) {
     } else if let Located::Found(p) = located {
         cfg.port = p;
     }
-    // Loopback must bypass any HTTP proxy, or Esc never reaches atp (and costs tokens).
+    cfg
+}
+
+/// NO_PROXY with loopback first: a proxy on loopback hides disconnects (Esc keeps costing tokens).
+fn no_proxy_list() -> String {
     let mut no_proxy: Vec<String> = vec!["127.0.0.1".into(), "localhost".into()];
     for v in [std::env::var("NO_PROXY").ok(), std::env::var("no_proxy").ok()].into_iter().flatten() {
         no_proxy.extend(v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
     }
-    no_proxy.dedup();
-    let no_proxy = no_proxy.join(",");
-    let settings_path = store::path(&format!("claude-settings-{}.json", cfg.instance));
-    eprintln!("atp: claude via {} (instance {}, {} account(s))", base_url(&cfg), cfg.instance, server_json(&cfg, "/health").await.map(|h| h["accounts"].to_string()).unwrap_or("?".into()));
-    std::fs::write(&settings_path, serde_json::to_string_pretty(&claude_settings(&cfg, &no_proxy)).unwrap()).unwrap_or_else(|e| fail(e));
+    let mut seen = std::collections::HashSet::new();
+    no_proxy.retain(|x| seen.insert(x.clone()));
+    no_proxy.join(",")
+}
 
-    // Ctrl+C belongs to claude; atp just waits for it.
+/// An executable on PATH; on Windows also npm's `.cmd` shims (Rust runs those safely).
+fn find_program(name: &str) -> PathBuf {
+    if cfg!(windows) {
+        if let Some(paths) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&paths) {
+                for ext in ["exe", "cmd", "bat"] {
+                    let p = dir.join(format!("{name}.{ext}"));
+                    if p.is_file() {
+                        return p;
+                    }
+                }
+            }
+        }
+    }
+    PathBuf::from(name)
+}
+
+async fn run_child(program: &str, args: Vec<String>, no_proxy: &str) -> ! {
+    // Ctrl+C belongs to the child; atp just waits for it.
     tokio::spawn(async {
         loop {
             let _ = tokio::signal::ctrl_c().await;
         }
     });
-    let status = tokio::process::Command::new("claude")
-        .arg("--settings")
-        .arg(&settings_path)
+    let status = tokio::process::Command::new(find_program(program))
         .args(&args)
-        .env("NO_PROXY", &no_proxy)
-        .env("no_proxy", &no_proxy)
+        .env("NO_PROXY", no_proxy)
+        .env("no_proxy", no_proxy)
         .status()
         .await
-        .unwrap_or_else(|e| fail(format!("cannot run claude: {e}")));
+        .unwrap_or_else(|e| fail(format!("cannot run {program}: {e} (is it installed and on PATH?)")));
     std::process::exit(status.code().unwrap_or(1));
 }
+
+async fn run_claude(raw: Vec<String>) {
+    let (opts, args) = split_claude_args(raw);
+    let cfg = ensure_instance(&opts).await;
+    let no_proxy = no_proxy_list();
+    let settings_path = store::path(&format!("claude-settings-{}.json", cfg.instance));
+    eprintln!("atp: claude via {} (instance {}, {} account(s))", base_url(&cfg), cfg.instance, server_json(&cfg, "/health").await.map(|h| h["accounts"].to_string()).unwrap_or("?".into()));
+    std::fs::write(&settings_path, serde_json::to_string_pretty(&claude_settings(&cfg, &no_proxy)).unwrap()).unwrap_or_else(|e| fail(e));
+    let mut full = vec!["--settings".to_string(), settings_path.display().to_string()];
+    full.extend(args);
+    run_child("claude", full, &no_proxy).await
+}
+
+/// Codex provider settings as `-c key=value` overrides (TOML values), for one run.
+fn codex_overrides(cfg: &Config, model: Option<&str>) -> Vec<String> {
+    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "atp".into());
+    let q = |v: &str| format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\""));
+    let mut kv = vec![
+        ("model_provider".to_string(), q("atp")),
+        ("model_providers.atp.name".into(), q("atp (GitHub Copilot)")),
+        ("model_providers.atp.base_url".into(), q(&format!("{}/v1", base_url(cfg)))),
+        ("model_providers.atp.wire_api".into(), q("responses")),
+        ("model_providers.atp.auth.command".into(), q(&exe)),
+        ("model_providers.atp.auth.args".into(), "[\"token\", \"--no-start\"]".into()),
+        ("model_providers.atp.auth.timeout_ms".into(), "10000".into()),
+        ("model_providers.atp.auth.refresh_interval_ms".into(), "3600000".into()),
+    ];
+    if let Some(m) = model {
+        kv.push(("model".into(), q(m)));
+    }
+    kv.into_iter().flat_map(|(k, v)| ["-c".to_string(), format!("{k}={v}")]).collect()
+}
+
+async fn run_codex(raw: Vec<String>) {
+    let (opts, args) = split_claude_args(raw);
+    let cfg = ensure_instance(&opts).await;
+    let no_proxy = no_proxy_list();
+    let user_model = args.iter().any(|a| a == "-m" || a == "--model" || a.starts_with("--model=") || a.starts_with("model="));
+    let default_model = cfg.models.iter().find(|(f, _)| f == "opus").map(|(_, m)| m.clone());
+    eprintln!("atp: codex via {}/v1 (instance {})", base_url(&cfg), cfg.instance);
+    let mut full = codex_overrides(&cfg, if user_model { None } else { default_model.as_deref() });
+    full.extend(args);
+    run_child("codex", full, &no_proxy).await
+}
+
+/// `atp token`: the local key on stdout (nothing else), starting the default proxy if needed.
+async fn print_token(no_start: bool) {
+    let key = store::local_key().unwrap_or_else(|e| fail(e));
+    if !no_start {
+        let cfg = ensure_instance(&ServeOpts::default()).await;
+        let _ = cfg;
+    }
+    println!("{key}");
+}
+
+fn codex_home() -> PathBuf {
+    std::env::var("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|_| {
+        PathBuf::from(std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_else(|_| ".".into())).join(".codex")
+    })
+}
+
+/// Writes the atp provider into ~/.codex/config.toml (read by Codex CLI and the ChatGPT / Codex
+/// desktop app) and makes it the default, with the credential helper as its auth command.
+fn setup_codex(undo: bool) {
+    use toml_edit::{value, Array, DocumentMut, Item, Table};
+    let dir = codex_home();
+    let path = dir.join("config.toml");
+    let state_path = store::path("codex-setup.json");
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut doc: DocumentMut = text.parse().unwrap_or_else(|e| fail(format!("{}: {e}", path.display())));
+    if undo {
+        let state: Value = std::fs::read_to_string(&state_path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
+        for key in ["model_provider", "model"] {
+            match state[key].as_str() {
+                Some(prev) => doc[key] = value(prev),
+                None => {
+                    doc.remove(key);
+                }
+            }
+        }
+        if let Some(Item::Table(providers)) = doc.get_mut("model_providers") {
+            providers.remove("atp");
+        }
+        std::fs::write(&path, doc.to_string()).unwrap_or_else(|e| fail(e));
+        let _ = std::fs::remove_file(&state_path);
+        println!("removed the atp provider from {} and restored the previous default", path.display());
+        return;
+    }
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| fail(e));
+    if !text.is_empty() {
+        let backup = dir.join(format!("config.toml.atp-backup-{}", codec::now_iso().replace([':', '.'], "-")));
+        std::fs::write(&backup, &text).unwrap_or_else(|e| fail(e));
+        println!("backup: {}", backup.display());
+    }
+    // Remember what we replace, once (re-running setup keeps the original values).
+    if !state_path.exists() {
+        let prev = json!({ "model_provider": doc.get("model_provider").and_then(|v| v.as_str()), "model": doc.get("model").and_then(|v| v.as_str()) });
+        std::fs::write(&state_path, prev.to_string()).unwrap_or_else(|e| fail(e));
+    }
+    let cfg = Config::load();
+    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "atp".into());
+    let mut auth = Table::new();
+    auth["command"] = value(exe);
+    let mut args = Array::new();
+    args.push("token");
+    auth["args"] = value(args);
+    auth["timeout_ms"] = value(30_000);
+    auth["refresh_interval_ms"] = value(3_600_000);
+    let mut provider = Table::new();
+    provider["name"] = value("atp (GitHub Copilot)");
+    provider["base_url"] = value(format!("http://127.0.0.1:{}/v1", cfg.instance_port_default()));
+    provider["wire_api"] = value("responses");
+    provider["auth"] = Item::Table(auth);
+    if doc.get("model_providers").is_none() {
+        let mut t = Table::new();
+        t.set_implicit(true);
+        doc["model_providers"] = Item::Table(t);
+    }
+    doc["model_providers"]["atp"] = Item::Table(provider);
+    doc["model_provider"] = value("atp");
+    if let Some((_, m)) = cfg.models.iter().find(|(f, _)| f == "opus") {
+        doc["model"] = value(m.as_str());
+    }
+    std::fs::write(&path, doc.to_string()).unwrap_or_else(|e| fail(e));
+    println!("configured {}: model_provider = \"atp\" (auth: atp token). Restart Codex / the desktop app. Undo: atp setup codex --undo", path.display());
+}
+
 
 // Two workers are plenty for a local proxy (default would be one per CPU core).
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
@@ -545,12 +799,15 @@ async fn main() {
     match cli.cmd {
         Cmd::Serve(opts) => {
             let cfg = instance_config(&opts);
-            let pool = Arc::new(Pool::new(startup_accounts(&cfg)));
+            let pool = Arc::new(Pool::new(startup_accounts(&cfg).await));
             if let Err(e) = server::serve(cfg, pool).await {
                 fail(e);
             }
         }
         Cmd::Claude { args } => run_claude(args).await,
+        Cmd::Codex { args } => run_codex(args).await,
+        Cmd::Token { no_start } => print_token(no_start).await,
+        Cmd::Setup { target: SetupTarget::Codex, undo } => setup_codex(undo),
         Cmd::Account(AccountCmd::Add { name, token_stdin, from_gh }) => add_account(name, token_stdin, from_gh).await,
         Cmd::Account(AccountCmd::Import { file, only }) => import_accounts(file, only).await,
         Cmd::Account(AccountCmd::List { check }) => list_accounts(check).await,
@@ -562,6 +819,7 @@ async fn main() {
                 fail(format!("no account named {name}"));
             }
         }
+        Cmd::Account(AccountCmd::Discover { import }) => discover_accounts(import).await,
         Cmd::Status(opts) => status(opts).await,
         Cmd::Stop(opts) => {
             let mut cfg = instance_config(&opts);

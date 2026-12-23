@@ -21,6 +21,7 @@ base64 = "0.22"
 tiktoken-rs = "0.7"
 uuid = { version = "1", features = ["v4"] }
 clap = { version = "4", features = ["derive"] }
+toml_edit = "0.22"
 
 [profile.release]
 opt-level = 3
