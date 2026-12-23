@@ -55,7 +55,20 @@ jobs:
           }
           Add-Content -Path $env:GITHUB_PATH -Value $cargoBin
           & "$cargoBin\rustup.exe" default stable
-      - uses: oven-sh/setup-bun@v2
+      # setup-bun symlinks bunx -> bun, which the LocalService runner account may not do (EPERM):
+      # unpack the official zip instead.
+      - name: Bun (official zip, no symlinks)
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'bun'
+          if (-not (Test-Path "$dir\bun.exe")) {
+            $zip = Join-Path $env:RUNNER_TEMP 'bun.zip'
+            Invoke-WebRequest https://github.com/oven-sh/bun/releases/latest/download/bun-windows-x64.zip -OutFile $zip
+            Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP -Force
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            Move-Item (Join-Path $env:RUNNER_TEMP 'bun-windows-x64\bun.exe') "$dir\bun.exe" -Force
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $dir
+          & "$dir\bun.exe" --version
       - run: bun install --frozen-lockfile
       - name: Build atp
         run: cargo build --release --locked --manifest-path rust/Cargo.toml
