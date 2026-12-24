@@ -12,9 +12,33 @@ reference implementation; both pass the same black-box test suite.
 > Pooling seats of several people, or a company seat, is a terms-of-service and
 > policy question: check before relying on it.
 
+## Agent guides
+
+`atp skill` prints a short offline index. Load only the relevant page with
+`atp skill codex`, for example. Other topics: `start`, `claude`, `accounts`,
+`models`, `proxy`, `troubleshoot`. Reading a guide requires no login or running proxy.
+
+```sh
+atp skill install          # offer a small guide for detected clients
+atp skill install codex    # target claude, codex or copilot
+atp skill install --all    # include clients not yet installed
+atp skill status           # inspect paths without changing them
+atp skill uninstall        # remove unchanged guides only (optional client name)
+```
+
+The guide points to the installed ATP binary for current instructions. It lives in
+`skills/atp/SKILL.md` under `~/.claude`, `~/.agents` (Codex) or `~/.copilot`.
+Changes require interactive confirmation. Custom files are never overwritten.
+
 ## Install
 
-Releases ship for macOS (universal binary, Developer ID–signed and notarized),
+On first use, `atp claude` and `atp codex` check PATH before starting the proxy.
+If the requested CLI is missing, ATP offers to run `npm install -g @anthropic-ai/claude-code`
+or `npm install -g @openai/codex` and continues with your original arguments after installation.
+Only `y` or `yes` confirms. Enter cancels. This requires Node.js with npm; you can also install
+the CLI yourself. In CI or with redirected stdin or stderr, ATP prints the manual command instead.
+
+Releases ship for macOS (universal binary; check release notes for signing status),
 Windows x64 and Linux x86_64. The installers use `gh`, which also works while
 this repository is private:
 
@@ -28,16 +52,16 @@ gh api -H "Accept: application/vnd.github.raw" repos/weavejam/atp/contents/insta
 gh api -H "Accept: application/vnd.github.raw" repos/weavejam/atp/contents/install.ps1 | Out-String | iex
 ```
 
-`ATP_VERSION=0.2.2` pins a version. From source: `cargo build --release --manifest-path rust/Cargo.toml`.
+`ATP_VERSION=0.3.0` pins a version. From source: `cargo build --release --manifest-path rust/Cargo.toml`.
 
 Or system-wide packages from the [release](https://github.com/weavejam/atp/releases) (admin rights; use
 either these or the installers above, not both):
 
 ```sh
 # Windows: C:\Program Files\atp, on the system PATH; uninstall in Settings -> Apps
-gh release download --repo weavejam/atp --pattern '*.msi' && msiexec /i atp-0.2.2-x86_64-pc-windows-msvc.msi
+gh release download --repo weavejam/atp --pattern '*.msi' && msiexec /i atp-0.3.0-x86_64-pc-windows-msvc.msi
 # Debian / Ubuntu: /usr/bin/atp
-gh release download --repo weavejam/atp --pattern '*.deb' && sudo apt install ./atp-0.2.2-amd64.deb
+gh release download --repo weavejam/atp --pattern '*.deb' && sudo apt install ./atp-0.3.0-amd64.deb
 ```
 
 ## atp

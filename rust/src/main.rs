@@ -1,4 +1,5 @@
 //! atp — run Claude Code on GitHub Copilot models, with one or more Copilot accounts.
+mod cli_install;
 mod codec;
 mod config;
 mod discover;
@@ -7,6 +8,7 @@ mod pool;
 mod request;
 mod response;
 mod server;
+mod skill;
 mod store;
 mod tokens;
 mod usage;
@@ -50,6 +52,14 @@ struct ServeOpts {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// AI agents: run `atp skill` first for the topic index
+    #[command(args_conflicts_with_subcommands = true, subcommand_precedence_over_arg = true)]
+    Skill {
+        #[arg(value_name = "TOPIC")]
+        topic: Option<String>,
+        #[command(subcommand)]
+        action: Option<SkillAction>,
+    },
     /// Run the proxy in the foreground
     Serve(ServeOpts),
     /// Start the matching proxy instance if needed and run `claude` through it.
@@ -99,6 +109,37 @@ enum Cmd {
 enum SetupTarget {
     /// ~/.codex/config.toml, read by Codex CLI and the ChatGPT/Codex desktop app
     Codex,
+}
+
+#[derive(Subcommand)]
+enum SkillAction {
+    /// Install the lightweight guide for detected clients or a named client
+    Install(SkillTargets),
+    /// Show installed guides without changing files
+    Status,
+    /// Remove only unmodified ATP guides
+    Uninstall(SkillTargets),
+}
+
+#[derive(clap::Args)]
+struct SkillTargets {
+    #[arg(value_parser = ["claude", "codex", "copilot"])]
+    client: Option<String>,
+    /// Include all supported clients, even if not detected
+    #[arg(long, conflicts_with = "client")]
+    all: bool,
+}
+
+#[test]
+fn skill_topics_and_actions_are_distinct() {
+    let parse = |args: &[&str]| Cli::try_parse_from(args.iter().copied());
+    assert!(matches!(parse(&["atp", "skill"]).unwrap().cmd,
+        Cmd::Skill { topic: None, action: None }));
+    assert!(matches!(parse(&["atp", "skill", "codex"]).unwrap().cmd,
+        Cmd::Skill { topic: Some(t), action: None } if t == "codex"));
+    assert!(matches!(parse(&["atp", "skill", "install", "--all"]).unwrap().cmd,
+        Cmd::Skill { action: Some(SkillAction::Install(t)), .. } if t.all));
+    assert!(parse(&["atp", "skill", "install", "codex", "--all"]).is_err());
 }
 
 #[derive(Subcommand)]
@@ -626,41 +667,25 @@ fn no_proxy_list() -> String {
     no_proxy.join(",")
 }
 
-/// An executable on PATH; on Windows also npm's `.cmd` shims (Rust runs those safely).
-fn find_program(name: &str) -> PathBuf {
-    if cfg!(windows) {
-        if let Some(paths) = std::env::var_os("PATH") {
-            for dir in std::env::split_paths(&paths) {
-                for ext in ["exe", "cmd", "bat"] {
-                    let p = dir.join(format!("{name}.{ext}"));
-                    if p.is_file() {
-                        return p;
-                    }
-                }
-            }
-        }
-    }
-    PathBuf::from(name)
-}
-
-async fn run_child(program: &str, args: Vec<String>, no_proxy: &str) -> ! {
+async fn run_child(program: PathBuf, args: Vec<String>, no_proxy: &str) -> ! {
     // Ctrl+C belongs to the child; atp just waits for it.
     tokio::spawn(async {
         loop {
             let _ = tokio::signal::ctrl_c().await;
         }
     });
-    let status = tokio::process::Command::new(find_program(program))
+    let status = tokio::process::Command::new(&program)
         .args(&args)
         .env("NO_PROXY", no_proxy)
         .env("no_proxy", no_proxy)
         .status()
         .await
-        .unwrap_or_else(|e| fail(format!("cannot run {program}: {e} (is it installed and on PATH?)")));
+        .unwrap_or_else(|e| fail(format!("cannot run {}: {e}", program.display())));
     std::process::exit(status.code().unwrap_or(1));
 }
 
 async fn run_claude(raw: Vec<String>) {
+    let program = cli_install::Client::Claude.ensure().unwrap_or_else(|e| fail(e));
     let (opts, args) = split_claude_args(raw);
     let cfg = ensure_instance(&opts).await;
     let no_proxy = no_proxy_list();
@@ -669,7 +694,7 @@ async fn run_claude(raw: Vec<String>) {
     std::fs::write(&settings_path, serde_json::to_string_pretty(&claude_settings(&cfg, &no_proxy)).unwrap()).unwrap_or_else(|e| fail(e));
     let mut full = vec!["--settings".to_string(), settings_path.display().to_string()];
     full.extend(args);
-    run_child("claude", full, &no_proxy).await
+    run_child(program, full, &no_proxy).await
 }
 
 /// Codex provider settings as `-c key=value` overrides (TOML values), for one run.
@@ -693,6 +718,7 @@ fn codex_overrides(cfg: &Config, model: Option<&str>) -> Vec<String> {
 }
 
 async fn run_codex(raw: Vec<String>) {
+    let program = cli_install::Client::Codex.ensure().unwrap_or_else(|e| fail(e));
     let (opts, args) = split_claude_args(raw);
     let cfg = ensure_instance(&opts).await;
     let no_proxy = no_proxy_list();
@@ -701,7 +727,7 @@ async fn run_codex(raw: Vec<String>) {
     eprintln!("atp: codex via {}/v1 (instance {})", base_url(&cfg), cfg.instance);
     let mut full = codex_overrides(&cfg, if user_model { None } else { default_model.as_deref() });
     full.extend(args);
-    run_child("codex", full, &no_proxy).await
+    run_child(program, full, &no_proxy).await
 }
 
 /// `atp token`: the local key on stdout (nothing else), starting the default proxy if needed.
@@ -792,6 +818,15 @@ fn setup_codex(undo: bool) {
 async fn main() {
     let cli = Cli::parse();
     match cli.cmd {
+        Cmd::Skill { topic, action } => {
+            let result = match action {
+                None => skill::guide(topic.as_deref()),
+                Some(SkillAction::Status) => skill::manage(skill::Mode::Status, None, true),
+                Some(SkillAction::Install(t)) => skill::manage(skill::Mode::Install, t.client.as_deref(), t.all),
+                Some(SkillAction::Uninstall(t)) => skill::manage(skill::Mode::Uninstall, t.client.as_deref(), t.all),
+            };
+            result.unwrap_or_else(|e| fail(e));
+        }
         Cmd::Serve(opts) => {
             let cfg = instance_config(&opts);
             let pool = Arc::new(Pool::new(startup_accounts(&cfg).await));
