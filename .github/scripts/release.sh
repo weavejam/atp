@@ -76,6 +76,7 @@ The installers download this release with \`gh\` (works while the repository is 
 Then: \`atp claude\`, \`atp codex\`, or \`atp setup codex\` for the ChatGPT/Codex desktop app.
 
 **Packages** (system-wide, need admin rights; use either these or the installers above, not both)
+- macOS: open \`atp-$v-universal-apple-darwin.pkg\` to install \`/usr/local/bin/atp\`.
 - Windows: \`atp-$v-x86_64-pc-windows-msvc.msi\` installs to \`C:\\Program Files\\atp\` and adds it to the system PATH; newer versions replace older ones; uninstall in Settings → Apps. Not code-signed yet, so SmartScreen may warn.
 - Debian/Ubuntu: \`gh release download $tag --repo $GITHUB_REPOSITORY --pattern '*.deb' && sudo apt install ./atp-$v-amd64.deb\` installs \`/usr/bin/atp\`.
 

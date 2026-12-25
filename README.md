@@ -1,16 +1,55 @@
-# copilot-claude-bridge / `atp`
+# ATP — Agent Token Proxy
 
-Run **Claude Code** on **GitHub Copilot** models. A local proxy that speaks the
-Anthropic Messages API to Claude Code and the OpenAI Responses API to the
-Copilot API, so e.g. `gpt-6.3-astra` can stand in for Opus. `atp` (Rust, in
-`rust/`) is the main implementation. It supports several Copilot accounts and
-needs ~10 MB of RAM. The original Bun/TypeScript bridge (`src/`) is kept as the
-reference implementation; both pass the same black-box test suite.
+**[简体中文](README.zh-CN.md)** · [Download](https://github.com/weavejam/atp/releases/latest) · [Install](#install) · [Agent guides](#agent-guides) · [Model mapping](#model-mapping) · [MIT](LICENSE)
+
+Keep your coding agent. Choose a model available to your GitHub Copilot account.
+
+ATP is a local proxy and a three-letter command. Run Claude Code or Codex in your
+project without replacing the client's default provider. ATP starts the proxy,
+selects the requested account and routes requests to Copilot. The client gets a
+local key, not your GitHub token. **Local proxy does not mean local inference:**
+requests, including code the agent sends, go to GitHub Copilot.
+
+## First run
+
+[Install ATP](#install) and use an account with Copilot access. If you're already
+signed in, ATP can [discover local logins](#accounts-and-commands) automatically.
+To opt out, set `ATP_AUTO_DISCOVER=0` before launching ATP.
+
+```sh
+atp claude          # start Claude Code in this directory
+atp codex           # or start Codex instead
+atp status          # inspect the proxy from another terminal
+```
+
+If you need to sign in, run `atp account add` and complete the GitHub device flow.
+If the agent CLI is missing, ATP asks before installing it. To explore offline,
+run `atp skill` — no account required.
+
+| Client | How ATP connects | Scope |
+| --- | --- | --- |
+| Claude Code | `atp claude` · Anthropic Messages | Current launch |
+| Codex CLI | `atp codex` · OpenAI Responses | Current launch |
+| Codex desktop | `atp setup codex` | Persistent; revert with `atp setup codex --undo` |
+| Other agents | `atp serve` · `/v1/messages` or `/v1/responses` | Manual integration; [protocol limits](#what-is-supported) apply |
+
+ATP does **not** expose `/v1/chat/completions`. An “OpenAI-compatible” setting alone is not enough.
 
 > ⚠️ This uses Copilot's API outside a GitHub-supported client. It is not
 > supported by GitHub or Anthropic, and Copilot's abuse detection applies.
 > Pooling seats of several people, or a company seat, is a terms-of-service and
 > policy question: check before relying on it.
+
+## Update
+
+With ATP 0.3.1 or later and a public release available:
+
+```sh
+atp update --check    # compare versions only
+atp update            # install the latest stable release
+```
+
+ATP checks the GitHub release asset's SHA-256 digest before installation. Standard system paths use MSI, PKG or DEB and may require administrator approval. Portable installations replace the executable in place. Restart existing proxy instances when convenient. Upgrading from 0.3.0? Use the [installer](#install) once first.
 
 ## Agent guides
 
@@ -31,6 +70,8 @@ The guide points to the installed ATP binary for current instructions. It lives 
 Changes require interactive confirmation. Custom files are never overwritten.
 
 ## Install
+
+[Download the latest release](https://github.com/weavejam/atp/releases/latest). Choose MSI or ZIP on Windows, DEB or tar.gz on Linux, and Universal ZIP or PKG (when available) on macOS. The PKG installs to `/usr/local/bin/atp`.
 
 On first use, `atp claude` and `atp codex` check PATH before starting the proxy.
 If the requested CLI is missing, ATP offers to run `npm install -g @anthropic-ai/claude-code`
@@ -64,9 +105,9 @@ gh release download --repo weavejam/atp --pattern '*.msi' && msiexec /i atp-0.3.
 gh release download --repo weavejam/atp --pattern '*.deb' && sudo apt install ./atp-0.3.0-amd64.deb
 ```
 
-## atp
+## Accounts and commands
 
-**No setup needed.** With no stored accounts, atp uses the GitHub logins already on
+**Automatic discovery.** With no stored accounts, atp uses the GitHub logins already on
 the machine:
 
 - Copilot CLI (read from the OS credential store);

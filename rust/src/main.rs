@@ -12,6 +12,7 @@ mod skill;
 mod store;
 mod tokens;
 mod usage;
+mod update;
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -25,7 +26,7 @@ use crate::config::Config;
 use crate::pool::{Account, Kind, Pool};
 
 #[derive(Parser)]
-#[command(name = "atp", version, about = "Run Claude Code on GitHub Copilot models through a local Anthropic-compatible proxy")]
+#[command(name = "atp", version, about = "Agent Token Proxy: run Claude Code and Codex with GitHub Copilot models")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -52,6 +53,12 @@ struct ServeOpts {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Update ATP from the latest stable GitHub release
+    Update {
+        /// Check for a newer version without downloading an installer
+        #[arg(long)]
+        check: bool,
+    },
     /// AI agents: run `atp skill` first for the topic index
     #[command(args_conflicts_with_subcommands = true, subcommand_precedence_over_arg = true)]
     Skill {
@@ -818,6 +825,7 @@ fn setup_codex(undo: bool) {
 async fn main() {
     let cli = Cli::parse();
     match cli.cmd {
+        Cmd::Update { check } => update::run(check).await.unwrap_or_else(|e| fail(e)),
         Cmd::Skill { topic, action } => {
             let result = match action {
                 None => skill::guide(topic.as_deref()),

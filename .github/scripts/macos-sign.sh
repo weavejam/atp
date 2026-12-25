@@ -36,12 +36,7 @@ esac
 team=${APPLE_TEAM_ID:-}
 out() { echo "$1" >>"${GITHUB_OUTPUT:-/dev/null}"; }
 
-if [[ $app == 0 ]]; then
-	warn "APPLE_DEVELOPER_ID_APP_P12 is not set: the macOS binary is NOT signed or notarized (Gatekeeper blocks it when downloaded with a browser; curl/gh downloads still run)"
-	out signed=false
-	out notarized=false
-	exit 0
-fi
+[[ $app == 1 && $notary == 1 && -n $team ]] || die "missing application signing or notarization configuration"
 
 sec=$(mktemp -d "${RUNNER_TEMP:-/tmp}/macos-sign.XXXXXX")
 kc=$sec/atp-sign.keychain-db
@@ -70,6 +65,11 @@ printf '%s' "$APPLE_DEVELOPER_ID_APP_P12" | tr -d ' \t\r\n' | openssl base64 -d 
 security import "$sec/app.p12" -k "$kc" -f pkcs12 -P "${APPLE_DEVELOPER_ID_APP_P12_PASSWORD:-}" -T /usr/bin/codesign >/dev/null ||
 	die "security import failed (wrong password, or no private key in the .p12; re-export with -legacy)"
 rm -f "$sec/app.p12"
+: "${APPLE_DEVELOPER_ID_INSTALLER_P12:?missing Developer ID Installer certificate}"
+: "${APPLE_DEVELOPER_ID_INSTALLER_P12_PASSWORD:?missing Installer password}"
+printf '%s' "$APPLE_DEVELOPER_ID_INSTALLER_P12" | tr -d ' \t\r\n' | openssl base64 -d -A >"$sec/installer.p12"
+security import "$sec/installer.p12" -k "$kc" -f pkcs12 -P "$APPLE_DEVELOPER_ID_INSTALLER_P12_PASSWORD" -T /usr/bin/pkgbuild -T /usr/bin/productsign >/dev/null
+rm -f "$sec/installer.p12"
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kcpw" "$kc" >/dev/null
 # Apple's Developer ID intermediates (pinned): a .p12 usually holds only the leaf.
 for c in "DeveloperIDG2CA.cer:f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a" \
@@ -115,11 +115,28 @@ echo "notarization: ${status:-no result} (submission ${id:-none})"
 case $status in
 Accepted) out notarized=true ;;
 "In Progress" | "")
-	warn "notarization did not finish in time (submission ${id:-none}): shipping signed, not yet notarized"
-	out notarized=false
+	die "notarization did not finish in time (submission ${id:-none})"
 	;;
 *)
 	[[ -z $id ]] || xcrun notarytool log "$id" "${auth[@]}" || true
 	die "notarization was rejected ($status)"
 	;;
 esac
+
+# Installer signatures and notarization are separate from the executable's.
+: "${team:?missing APPLE_TEAM_ID}"
+version=${GITHUB_REF_NAME#v}
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'expected stable release tag'
+installer=$(security find-identity -v -p basic "$kc" | grep '"Developer ID Installer:' | grep -F "($team)" | awk '{print $2}')
+[[ $installer =~ ^[0-9A-F]{40}$ ]] || die 'expected one matching installer identity'
+pkg="out/atp-$version-universal-apple-darwin.pkg"
+mkdir -p "$sec/root/usr/local/bin" out
+install -m 755 "$bin" "$sec/root/usr/local/bin/atp"
+pkgbuild --root "$sec/root" --install-location / --identifier com.weavejam.atp.pkg \
+  --version "$version" --ownership recommended --sign "$installer" --keychain "$kc" --timestamp "$pkg"
+pkgutil --check-signature "$pkg" | grep -F "($team)" || die 'unexpected installer signature'
+xcrun notarytool submit "$pkg" "${auth[@]}" --wait --timeout 30m --output-format json >"$sec/pkg.json"
+[[ $(plutil -extract status raw -o - "$sec/pkg.json") == Accepted ]] || die 'installer notarization failed'
+xcrun stapler staple "$pkg"
+xcrun stapler validate "$pkg"
+spctl --assess --type install --verbose=2 "$pkg"

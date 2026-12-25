@@ -5,15 +5,18 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  # weavejam runs Actions on its self-hosted runners (hosted runners are billing-blocked):
-  # see the org's self-hosted-runners notes. No `shell: bash` on Windows (WSL launcher).
+  # Only private push builds use the internal runners.
+  # No `shell: bash` on Windows (WSL launcher).
   test-linux:
-    runs-on: [self-hosted, Linux]
+    runs-on: ${{ github.event.repository.private && github.event_name == 'push' && fromJSON('["self-hosted","Linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
@@ -27,6 +30,8 @@ jobs:
       - run: bun install --frozen-lockfile
       - name: Build atp
         run: cargo build --release --locked --manifest-path rust/Cargo.toml
+      - name: Unit tests
+        run: cargo test --release --locked --manifest-path rust/Cargo.toml
       - name: Typecheck (Bun reference implementation, tests, eval)
         run: bunx tsc --noEmit -p .
       - name: Conformance (atp)
@@ -43,7 +48,7 @@ jobs:
           x=$(mktemp -d) && dpkg-deb -x "$deb" "$x" && "$x/usr/bin/atp" --version
 
   test-windows:
-    runs-on: [self-hosted, Windows]
+    runs-on: ${{ github.event.repository.private && github.event_name == 'push' && fromJSON('["self-hosted","Windows"]') || 'windows-latest' }}
     timeout-minutes: 40
     defaults:
       run:

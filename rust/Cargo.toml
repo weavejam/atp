@@ -1,8 +1,9 @@
 [package]
 name = "atp"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
-description = "atp: run Claude Code on GitHub Copilot models (Anthropic Messages API -> Copilot Responses API), with multiple Copilot accounts"
+description = "ATP — Agent Token Proxy for Claude Code and Codex"
+license = "MIT"
 
 [[bin]]
 name = "atp"

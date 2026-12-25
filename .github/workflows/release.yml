@@ -1,8 +1,6 @@
 name: release
 
-# Push a tag v<version> (matching rust/Cargo.toml). Linux and Windows build and publish right away;
-# the macOS build runs whenever the self-hosted mac runner is online and then updates the release.
-# Assets go straight to the release (REST API): no Actions artifacts (the org's quota can run out).
+# Publish only after all platform packages have passed verification.
 on:
   push:
     tags: ["v*"]
@@ -46,10 +44,10 @@ jobs:
         run: |
           cargo build --release --locked --manifest-path rust/Cargo.toml
           target="$(uname -m)-unknown-linux-gnu"
-          mkdir -p out stage && cp rust/target/release/atp README.md stage/
+          mkdir -p out stage && cp rust/target/release/atp README.md README.zh-CN.md LICENSE stage/
           ./stage/atp --version
           f="out/atp-${{ needs.version.outputs.version }}-$target.tar.gz"
-          tar -C stage -czf "$f" atp README.md
+          tar -C stage -czf "$f" atp README.md README.zh-CN.md LICENSE
           deb=$(bash packaging/linux/build-deb.sh "${{ needs.version.outputs.version }}" rust/target/release/atp out)
           dpkg-deb --info "$deb"
           x=$(mktemp -d) && dpkg-deb -x "$deb" "$x" && "$x/usr/bin/atp" --version
@@ -80,7 +78,7 @@ jobs:
           cargo build --release --locked --manifest-path rust/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force out, stage | Out-Null
-          Copy-Item rust/target/release/atp.exe, README.md stage/
+          Copy-Item rust/target/release/atp.exe, README.md, README.zh-CN.md, LICENSE stage/
           & ./stage/atp.exe --version
           $v = '${{ needs.version.outputs.version }}'
           $zip = "atp-$v-x86_64-pc-windows-msvc.zip"
@@ -97,11 +95,11 @@ jobs:
           }
 
   publish:
-    needs: [version, build-linux, build-windows]
+    needs: [version, build-linux, build-windows, build-macos]
     runs-on: [self-hosted, Linux]
     steps:
       - uses: actions/checkout@v4
-      - run: bash .github/scripts/release.sh finalize "${{ needs.version.outputs.release_id }}" "$GITHUB_REF_NAME"
+      - run: bash .github/scripts/release.sh finalize "${{ needs.version.outputs.release_id }}" "$GITHUB_REF_NAME" "universal (Apple silicon + Intel), signed and notarized; stapled PKG"
 
   build-macos:
     needs: version
@@ -142,6 +140,8 @@ jobs:
         env:
           APPLE_DEVELOPER_ID_APP_P12: ${{ secrets.APPLE_DEVELOPER_ID_APP_P12 }}
           APPLE_DEVELOPER_ID_APP_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_APP_P12_PASSWORD }}
+          APPLE_DEVELOPER_ID_INSTALLER_P12: ${{ secrets.APPLE_DEVELOPER_ID_INSTALLER_P12 }}
+          APPLE_DEVELOPER_ID_INSTALLER_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_INSTALLER_P12_PASSWORD }}
           APPLE_NOTARY_API_KEY_P8: ${{ secrets.APPLE_NOTARY_API_KEY_P8 }}
           APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
           APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
@@ -149,12 +149,7 @@ jobs:
         run: bash .github/scripts/macos-sign.sh stage/atp
       - name: Package, upload, update the release
         run: |
-          cp README.md stage/
+          cp README.md README.zh-CN.md LICENSE stage/
           f="out/atp-${{ needs.version.outputs.version }}-universal-apple-darwin.zip"
           (cd stage && ditto -c -k --sequesterRsrc . "../$f")
-          bash .github/scripts/release.sh upload "${{ needs.version.outputs.release_id }}" "$f"
-          signed="${{ steps.sign.outputs.signed }}"; notarized="${{ steps.sign.outputs.notarized }}"
-          if [ "$signed" = true ] && [ "$notarized" = true ]; then state="universal (Apple silicon + Intel), signed and notarized (Developer ID: Suzhou Zhishi Miaoyan Software Technology Co., Ltd)"
-          elif [ "$signed" = true ]; then state="universal, signed (Developer ID: Suzhou Zhishi Miaoyan Software Technology Co., Ltd), notarization pending"
-          else state="universal, NOT signed"; fi
-          bash .github/scripts/release.sh finalize "${{ needs.version.outputs.release_id }}" "$GITHUB_REF_NAME" "$state"
+          bash .github/scripts/release.sh upload "${{ needs.version.outputs.release_id }}" "$f" "${f%.zip}.pkg"
