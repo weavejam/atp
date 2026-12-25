@@ -80,6 +80,8 @@ atp skill uninstall       # 只移除未被修改的 ATP 引导文件
 
 ## 其他客户端与隐私边界
 
+[OpenCode 手动配置示例](docs/opencode.md)：已用 1.19.6 和本地模拟上游跑通流式文本，尚未验证真实 Copilot 账号、工具调用和多轮会话。
+
 `atp serve` 提供 Anthropic Messages（`/v1/messages`）和 OpenAI Responses（`/v1/responses`）接口。仅支持 `/v1/chat/completions` 的客户端不能直接接入。详见[协议支持范围](README.md#what-is-supported)。
 
 客户端通过本地密钥访问代理，不需要持有 GitHub 令牌。不要把 `atp token` 的输出贴到聊天、日志或 issue 中。手动保存的账号信息默认位于 `~/.atp/accounts.json`，依赖系统用户目录权限保护，请勿提交到 Git。

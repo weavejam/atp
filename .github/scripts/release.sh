@@ -42,10 +42,13 @@ finalize)
 	v=${tag#v}
 	work=$(mktemp -d)
 	trap 'rm -rf "$work"' EXIT
-	curl -fsS "${auth[@]}" "$api/releases/$id/assets?per_page=100" | j "'\n'.join(str(a['id'])+' '+a['name'] for a in d if a['name'].startswith('atp-'))" >"$work/assets"
-	while read -r aid name; do
-		[[ -n $aid ]] || continue
-		curl -fsSL "${auth[@]}" -H "Accept: application/octet-stream" -o "$work/$name" "$api/releases/assets/$aid"
+	curl -fsS "${auth[@]}" "$api/releases/$id/assets?per_page=100" | j "'\n'.join(str(a['id'])+' '+a['name']+' '+str(a.get('digest')) for a in d if a['name'].startswith('atp-'))" >"$work/assets"
+	[[ $(wc -l <"$work/assets") -eq 6 ]] || { echo 'Expected six platform assets' >&2; exit 1; }
+	while read -r aid name digest; do
+		[[ $name =~ ^atp-[A-Za-z0-9._-]+$ && $digest =~ ^sha256:[0-9a-f]{64}$ ]] || exit 1
+		# Request only the binary media type. JSON metadata must never enter SHA256SUMS.
+		curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" -o "$work/$name" "$api/releases/assets/$aid"
+		printf '%s  %s\n' "${digest#sha256:}" "$work/$name" | sha256sum -c -
 	done <"$work/assets"
 	(cd "$work" && sha256sum atp-* >SHA256SUMS)
 	bash "$0" upload "$id" "$work/SHA256SUMS"

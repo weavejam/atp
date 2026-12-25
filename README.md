@@ -31,6 +31,7 @@ run `atp skill` — no account required.
 | Claude Code | `atp claude` · Anthropic Messages | Current launch |
 | Codex CLI | `atp codex` · OpenAI Responses | Current launch |
 | Codex desktop | `atp setup codex` | Persistent; revert with `atp setup codex --undo` |
+| [OpenCode (experimental)](docs/opencode.md) | Custom Anthropic provider | Text streaming tested with a simulated upstream |
 | Other agents | `atp serve` · `/v1/messages` or `/v1/responses` | Manual integration; [protocol limits](#what-is-supported) apply |
 
 ATP does **not** expose `/v1/chat/completions`. An “OpenAI-compatible” setting alone is not enough.
@@ -100,9 +101,11 @@ either these or the installers above, not both):
 
 ```sh
 # Windows: C:\Program Files\atp, on the system PATH; uninstall in Settings -> Apps
-gh release download --repo weavejam/atp --pattern '*.msi' && msiexec /i atp-0.3.0-x86_64-pc-windows-msvc.msi
+gh release download --repo weavejam/atp --pattern '*.msi' --output atp.msi && msiexec /i atp.msi
 # Debian / Ubuntu: /usr/bin/atp
-gh release download --repo weavejam/atp --pattern '*.deb' && sudo apt install ./atp-0.3.0-amd64.deb
+gh release download --repo weavejam/atp --pattern '*.deb' --output atp.deb && sudo apt install ./atp.deb
+# macOS: /usr/local/bin/atp
+gh release download --repo weavejam/atp --pattern '*.pkg' --output atp.pkg && open atp.pkg
 ```
 
 ## Accounts and commands

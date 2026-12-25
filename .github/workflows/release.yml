@@ -13,7 +13,7 @@ env:
 
 jobs:
   version:
-    runs-on: [self-hosted, Linux]
+    runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.v.outputs.version }}
       release_id: ${{ steps.r.outputs.id }}
@@ -30,7 +30,7 @@ jobs:
 
   build-linux:
     needs: version
-    runs-on: [self-hosted, Linux]
+    runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
@@ -55,7 +55,7 @@ jobs:
 
   build-windows:
     needs: version
-    runs-on: [self-hosted, Windows]
+    runs-on: windows-latest
     timeout-minutes: 40
     defaults:
       run:
@@ -96,28 +96,17 @@ jobs:
 
   publish:
     needs: [version, build-linux, build-windows, build-macos]
-    runs-on: [self-hosted, Linux]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: bash .github/scripts/release.sh finalize "${{ needs.version.outputs.release_id }}" "$GITHUB_REF_NAME" "universal (Apple silicon + Intel), signed and notarized; stapled PKG"
 
   build-macos:
     needs: version
-    runs-on: [self-hosted, macOS]
+    runs-on: macos-latest
+    environment: apple-signing
     timeout-minutes: 90
-    env:
-      # The mac runner has no direct egress: everything goes through its reverse-tunnel proxy.
-      HTTP_PROXY: http://127.0.0.1:3128
-      HTTPS_PROXY: http://127.0.0.1:3128
-      NO_PROXY: localhost,127.0.0.1
     steps:
-      - name: Wait for the reverse-tunnel proxy
-        run: |
-          for i in $(seq 1 12); do
-            if curl -fsS -o /dev/null --max-time 8 -x "$HTTPS_PROXY" https://github.com; then echo "proxy OK ($i)"; exit 0; fi
-            sleep 5
-          done
-          echo "::error::proxy $HTTPS_PROXY unreachable"; exit 1
       - uses: actions/checkout@v4
       - name: Rust toolchain (both macOS targets)
         run: |
@@ -128,12 +117,14 @@ jobs:
           "$HOME/.cargo/bin/rustup" target add aarch64-apple-darwin x86_64-apple-darwin
       - name: Build universal binary
         run: |
+          export RUSTFLAGS="--remap-path-prefix=$HOME=/build"
           for t in aarch64-apple-darwin x86_64-apple-darwin; do
             cargo build --release --locked --manifest-path rust/Cargo.toml --target "$t"
           done
           mkdir -p stage out
           lipo -create -output stage/atp rust/target/aarch64-apple-darwin/release/atp rust/target/x86_64-apple-darwin/release/atp
           lipo -info stage/atp
+          if LC_ALL=C grep -aFq "$HOME/" stage/atp; then echo 'Local build paths in binary'; exit 1; fi
           ./stage/atp --version
       - name: Sign and notarize (Developer ID, Suzhou Zhishi Miaoyan, QTKH7M6UMC)
         id: sign
