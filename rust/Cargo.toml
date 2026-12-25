@@ -1,6 +1,6 @@
 [package]
 name = "atp"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
 description = "ATP — Agent Token Proxy for Claude Code and Codex"
 license = "MIT"
@@ -10,6 +10,10 @@ name = "atp"
 path = "src/main.rs"
 
 [dependencies]
+chrono = "0.4"
+keyring = { version = "3", features = ["windows-native", "apple-native", "sync-secret-service", "crypto-rust", "vendored"] }
+webbrowser = "1"
+serde = { version = "1", features = ["derive"] }
 axum = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "process", "sync", "signal", "fs", "io-util"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "http2", "json"] }

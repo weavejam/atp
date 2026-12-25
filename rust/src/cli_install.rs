@@ -5,6 +5,7 @@ use std::process::{Command, Stdio};
 pub enum Client {
     Claude,
     Codex,
+    Copilot,
 }
 
 pub(crate) fn find(name: &str) -> Option<PathBuf> {
@@ -51,6 +52,7 @@ impl Client {
         let (name, package) = match self {
             Self::Claude => ("claude", "@anthropic-ai/claude-code"),
             Self::Codex => ("codex", "@openai/codex"),
+            Self::Copilot => ("copilot", "@github/copilot"),
         };
         if let Some(path) = find(name) {
             return Ok(path);

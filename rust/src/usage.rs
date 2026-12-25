@@ -50,10 +50,11 @@ pub fn summarize(cfg: &Config, days: u64) -> Value {
         if r.get("error").map_or(false, |e| !e.is_null()) {
             add(m, "errors", 1);
         }
-        add(m, "input", u["input_tokens"].as_u64().unwrap_or(0));
-        add(m, "cached", u["cache_read_input_tokens"].as_u64().unwrap_or(0));
-        add(m, "cacheWrite", u["cache_creation_input_tokens"].as_u64().unwrap_or(0));
-        add(m, "output", u["output_tokens"].as_u64().unwrap_or(0));
+        let [input, cached, write, output] = crate::report::counts(u);
+        add(m, "input", input);
+        add(m, "cached", cached);
+        add(m, "cacheWrite", write);
+        add(m, "output", output);
     }
     Value::Object(out)
 }

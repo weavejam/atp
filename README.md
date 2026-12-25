@@ -12,9 +12,7 @@ requests, including code the agent sends, go to GitHub Copilot.
 
 ## First run
 
-[Install ATP](#install) and use an account with Copilot access. If you're already
-signed in, ATP can [discover local logins](#accounts-and-commands) automatically.
-To opt out, set `ATP_AUTO_DISCOVER=0` before launching ATP.
+[Install ATP](#install), then start either agent. In 0.4 an interactive first launch with no configured ATP account or default offers Local, Cloud or Cancel. Cloud sends project data to the Hub you select; only use a trusted server. CI and pipelines do not answer prompts.
 
 ```sh
 atp claude          # start Claude Code in this directory
@@ -22,9 +20,15 @@ atp codex           # or start Codex instead
 atp status          # inspect the proxy from another terminal
 ```
 
-If you need to sign in, run `atp account add` and complete the GitHub device flow.
-If the agent CLI is missing, ATP asks before installing it. To explore offline,
-run `atp skill` — no account required.
+```sh
+atp doctor           # local checks, no model call
+atp login            # official ATP Hub; use --server URL for self-hosting
+atp use cloud        # set a default explicitly; use local to switch back
+atp claude --local   # override once, without changing the default
+atp whoami --cloud   # check assigned models
+```
+
+`atp login --local` launches the [official Copilot CLI login](https://docs.github.com/copilot/reference/cli-command-reference). That does not grant ATP a GitHub credential or guarantee access to models. Local mode needs its own authorized configuration. If a CLI is missing, ATP asks before npm installation. See [login and routing](docs/cloud.md), [usage reports](docs/usage.md), or run `atp skill` offline.
 
 | Client | How ATP connects | Scope |
 | --- | --- | --- |

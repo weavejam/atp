@@ -141,7 +141,8 @@ pub async fn run(check: bool) -> Result<()> {
         .and_then(|s| s.strip_prefix('v'))
         .ok_or("missing release version")?;
     let current = env!("CARGO_PKG_VERSION");
-    let newer = version(latest)? > version(current)?;
+    let (base, preview) = current.split_once('-').map_or((current, false), |(v, _)| (v, true));
+    let newer = version(latest)? > version(base)? || (preview && version(latest)? == version(base)?);
     println!("ATP {current} · latest stable {latest}");
     if !newer {
         println!("Already up to date.");

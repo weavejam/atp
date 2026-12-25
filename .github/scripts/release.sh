@@ -62,6 +62,12 @@ finalize)
 	fi
 	files=$(cd "$work" && ls -1 atp-* SHA256SUMS | sed 's/^/- /')
 	cat >"$work/notes.md" <<EOF
+## ATP $v
+
+See the [release notes](https://github.com/$GITHUB_REPOSITORY/blob/$tag/CHANGELOG.md), [中文指南](https://github.com/$GITHUB_REPOSITORY/blob/$tag/README.zh-CN.md) and [Hub setup](https://github.com/$GITHUB_REPOSITORY/blob/$tag/docs/cloud.md).
+
+Upgrade an existing installation with \`atp update\` (0.3.1+). Run \`atp doctor\` to inspect local setup, \`atp login\` to sign into a Hub or \`atp usage --html\` for an offline usage report. Hub login does not automatically grant model access.
+
 ## Install
 
 **macOS / Linux**

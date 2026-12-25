@@ -41,14 +41,20 @@ atp update           # 校验 SHA-256 并安装新版
 
 ## 第一次使用
 
-需要有 Copilot 访问权限的 GitHub 账号。没有已保存账号时，ATP 默认从本机 Copilot CLI、VS Code、`gh` 和相关环境变量发现登录信息，并向 GitHub 验证。若不希望自动发现，请在第一次启动前设置环境变量 `ATP_AUTO_DISCOVER=0`。
+从 0.4 起，直接在交互式终端运行 `atp claude` 或 `atp codex`。没有配置本地账号和默认来源时，首次启动会让你选择 Local、Cloud 或取消。选 Cloud 后在浏览器完成注册及设备确认；尚未获准使用模型时，请联系管理员。云端模式会将请求内容发给所选 Hub，只连接可信服务。
 
 ```sh
-atp account discover   # 查看本机可用登录
-atp account add        # 需要新登录时，用浏览器完成 GitHub 设备授权
-atp models             # 查看可用模型
-atp claude -p "概括这个项目的目录结构"
+atp doctor                  # 检查环境，不调用模型
+atp login                   # 默认登录 https://atp.weavejam.com
+atp login --server URL      # 自建 Hub（代替上一步）
+atp whoami --cloud          # 检查已获授权的模型
+atp use cloud               # 设置默认来源
+atp claude --local          # 仅本次使用本地模式
+atp use local               # 切回本地，登录状态不变
+atp use                     # 查看当前默认值
 ```
+
+`atp login --local` 启动 GitHub 官方 Copilot CLI 的登录流程。官方客户端登录成功不代表 ATP 自动获得权限；本地模式仍需单独配置已授权的访问方式。`atp whoami --local` 检查 ATP 已配置账号，`atp logout --local --account NAME` 在确认后移除指定的 ATP 本地记录，不会退出其他客户端。详见[登录与来源](docs/cloud.md)和[用量报告](docs/usage.md)。
 
 没有安装对应助手？在交互式终端里，ATP 会先显示 npm 全局安装命令。输入 `y` 或 `yes` 才会安装，回车取消。此功能需要 Node.js 和 npm；在 CI 或标准输入被重定向时不会自动安装。
 

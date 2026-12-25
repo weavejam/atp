@@ -147,9 +147,11 @@ async fn call_upstream(app: &App, session: &str, model: &str, body: &str) -> Res
                 .http
                 .post(format!("{}/responses", cred.base))
                 .bearer_auth(&cred.bearer)
-                .header("copilot-integration-id", &app.cfg.integration_id)
                 .header("content-type", "application/json")
-                .header("accept", "text/event-stream");
+                .header("accept", if app.cfg.cloud { "text/event-stream, application/json" } else { "text/event-stream" });
+            if !app.cfg.cloud {
+                rb = rb.header("copilot-integration-id", &app.cfg.integration_id);
+            }
             if cred.editor_headers {
                 rb = rb.header("editor-version", github::EDITOR_VERSION).header("editor-plugin-version", github::PLUGIN_VERSION).header("openai-intent", "conversation-agent");
             }
@@ -157,6 +159,12 @@ async fn call_upstream(app: &App, session: &str, model: &str, body: &str) -> Res
                 Ok(r) if r.status().is_success() => break Ok(r),
                 Ok(r) => {
                     let st = r.status().as_u16();
+                    // Never echo Hub error bodies (which may contain request headers) to logs or clients.
+                    if app.cfg.cloud {
+                        let status = if r.status().is_redirection() { 502 } else { st };
+                        let retry = retry_after(&r).map(|d| ceil_secs(d).to_string());
+                        return Err(UpstreamError { status, text: format!("ATP Hub: HTTP {st}"), retry_after: retry });
+                    }
                     let ra = retry_after(&r);
                     let ra_hdr = r.headers().get("retry-after").and_then(|v| v.to_str().ok()).map(String::from);
                     let text_needed = st == 403 || st == 400 || st == 404 || st == 429;
@@ -430,12 +438,14 @@ async fn responses_passthrough(app: Arc<App>, headers: &HeaderMap, body: Bytes) 
     let content_type = upstream.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("application/json").to_string();
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(64);
     let app2 = app.clone();
+    let content_type_is_json = !stream && content_type.starts_with("application/json");
     let sess = crate::codec::short_hash(&session, 12);
     tokio::spawn(async move {
         // Forward bytes unchanged; watch them for the final usage, stop when the client leaves.
         let _lease = lease;
         let mut parser = SseParser::default();
         let mut usage_v = zero_usage();
+        let mut json_buf = content_type_is_json.then(Vec::new);
         let mut error: Option<String> = None;
         let mut bytes = upstream.bytes_stream();
         loop {
@@ -443,9 +453,16 @@ async fn responses_passthrough(app: Arc<App>, headers: &HeaderMap, body: Bytes) 
                 _ = tx.closed() => { error = Some("client aborted".into()); break; }
                 chunk = bytes.next() => match chunk {
                     Some(Ok(b)) => {
-                        for ev in parser.push(&b).into_iter().flatten() {
-                            if matches!(ev["type"].as_str(), Some("response.completed" | "response.incomplete")) {
-                                usage_v = ev["response"]["usage"].clone();
+                        if content_type_is_json {
+                            if let Some(buf) = &mut json_buf {
+                                if buf.len() + b.len() <= 16 * 1024 * 1024 { buf.extend_from_slice(&b); }
+                                else { json_buf = None; }
+                            }
+                        } else {
+                            for ev in parser.push(&b).into_iter().flatten() {
+                                if matches!(ev["type"].as_str(), Some("response.completed" | "response.incomplete")) {
+                                    usage_v = ev["response"]["usage"].clone();
+                                }
                             }
                         }
                         if tx.send(Ok(b)).await.is_err() { error = Some("client aborted".into()); break; }
@@ -456,6 +473,11 @@ async fn responses_passthrough(app: Arc<App>, headers: &HeaderMap, body: Bytes) 
             }
         }
         drop(bytes);
+        if let Some(buf) = json_buf {
+            if let Ok(mut obj) = serde_json::from_slice::<Value>(&buf) {
+                if obj["usage"].is_object() { usage_v = obj["usage"].take(); }
+            }
+        }
         let mut rec = json!({ "t": now_iso(), "api": "responses", "clientModel": model, "upstreamModel": model, "account": account, "session": sess, "usage": usage_v, "stop": if error.is_some() { "error" } else { "end" }, "ms": started.elapsed().as_millis() as u64 });
         if let Some(e) = error {
             rec["error"] = json!(e);
@@ -493,7 +515,7 @@ fn models_list(app: &App) -> Value {
     let mut ids: Vec<String> = app.pool.accounts().iter().flat_map(|a| a.model_ids()).collect();
     ids.sort();
     ids.dedup();
-    json!({ "object": "list", "data": ids.into_iter().map(|id| json!({ "id": id, "object": "model", "owned_by": "github-copilot" })).collect::<Vec<_>>() })
+    json!({ "object": "list", "data": ids.into_iter().map(|id| json!({ "id": id, "object": "model", "owned_by": if app.cfg.cloud { "atp-hub" } else { "github-copilot" } })).collect::<Vec<_>>() })
 }
 
 /// Requests must carry the local key (`atp token`) as a bearer token or x-api-key.
@@ -521,7 +543,7 @@ fn accounts_status(app: &App) -> Value {
 
 async fn dispatch(State(app): State<Arc<App>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Response<Body> {
     let path = uri.path();
-    let protected = path.starts_with("/v1/") || matches!(path, "/accounts" | "/reload" | "/shutdown" | "/usage");
+    let protected = (app.cfg.cloud && path != "/health") || path.starts_with("/v1/") || matches!(path, "/accounts" | "/reload" | "/shutdown" | "/usage");
     if protected && !authorized(&app, &headers) {
         return error_response(401, "missing or wrong local key: run `atp token` (clients started by atp get it automatically)", &[]);
     }
@@ -553,6 +575,9 @@ async fn dispatch(State(app): State<Arc<App>>, method: Method, uri: Uri, headers
         return json_response(StatusCode::OK, &usage::summarize(&app.cfg, days), &[]);
     }
     if method == Method::POST && path == "/reload" {
+        if app.cfg.cloud {
+            return error_response(409, "restart the cloud instance after changing logins", &[]);
+        }
         // A store read error keeps the current accounts; a selection that now matches nothing
         // leaves this instance without accounts (never another account).
         let fresh = match crate::build_accounts(&app.cfg).await {
@@ -576,12 +601,16 @@ async fn dispatch(State(app): State<Arc<App>>, method: Method, uri: Uri, headers
 }
 
 pub async fn serve(cfg: Config, pool: Arc<Pool>) -> Result<(), String> {
-    let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(30)).build().map_err(|e| e.to_string())?;
+    let http = if cfg.cloud {
+        crate::cloud::client()?
+    } else {
+        reqwest::Client::builder().connect_timeout(Duration::from_secs(30)).build().map_err(|e| e.to_string())?
+    };
     let addr = format!("{}:{}", cfg.host, cfg.port);
     let listener = tokio::net::TcpListener::bind(&addr).await.map_err(|e| format!("cannot listen on {addr}: {e}"))?;
     let models: Vec<String> = cfg.models.iter().map(|(k, v)| format!("{k}={v}")).collect();
     println!("atp {} on http://{addr} -> {}  accounts={}  map={}", env!("CARGO_PKG_VERSION"), cfg.upstream_label(), pool.accounts().len(), models.join(","));
-    let local_key = if cfg.auth_required { Some(crate::store::local_key()?) } else { None };
+    let local_key = if cfg.cloud { Some(crate::cloud::local_key()?) } else if cfg.auth_required { Some(crate::store::local_key()?) } else { None };
     let app = Arc::new(App { local_key, cfg, pool, http, shutdown: Notify::new() });
     let warm = app.clone();
     tokio::spawn(async move { warm.pool.warm_up(&warm.cfg, &warm.http).await });

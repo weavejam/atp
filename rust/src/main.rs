@@ -1,5 +1,9 @@
 //! atp — run Claude Code on GitHub Copilot models, with one or more Copilot accounts.
 mod cli_install;
+mod backend;
+mod onboarding;
+mod cloud;
+mod report;
 mod codec;
 mod config;
 mod discover;
@@ -36,6 +40,12 @@ struct Cli {
 /// runs as its own instance (own port, derived from the options unless --port is given).
 #[derive(clap::Args, Clone, Default, Debug)]
 struct ServeOpts {
+    /// Use only the signed-in ATP Hub for this invocation
+    #[arg(long, conflicts_with = "local")]
+    cloud: bool,
+    /// Use local accounts for this invocation
+    #[arg(long)]
+    local: bool,
     /// Port (default 4142, or one derived from the options below)
     #[arg(long)]
     port: Option<u16>,
@@ -53,6 +63,14 @@ struct ServeOpts {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Show or set the default credential source for new invocations
+    Use { #[arg(value_enum)] backend: Option<backend::Backend> },
+    #[command(flatten)]
+    Cloud(cloud::Action),
+    /// Check installed tools, local configuration, Hub session and proxy without running a model
+    Doctor,
+    /// Daily tokens and estimated API cost. Use --html to open an offline report
+    Usage(report::Options),
     /// Update ATP from the latest stable GitHub release
     Update {
         /// Check for a newer version without downloading an installer
@@ -89,6 +107,10 @@ enum Cmd {
         /// Do not start the proxy
         #[arg(long)]
         no_start: bool,
+        #[arg(long, conflicts_with = "local")]
+        cloud: bool,
+        #[arg(long)]
+        local: bool,
     },
     /// Configure a client once to use atp through the credential helper (no tokens in its settings)
     Setup {
@@ -109,6 +131,10 @@ enum Cmd {
     Models {
         #[arg(long)]
         account: Option<String>,
+        #[arg(long, conflicts_with = "local")]
+        cloud: bool,
+        #[arg(long)]
+        local: bool,
     },
 }
 
@@ -191,6 +217,7 @@ enum AccountCmd {
 /// setup (no tokens, no stored accounts, no filter) uses the logins already on this machine
 /// (Copilot CLI, VS Code Copilot, gh CLI, env), unless ATP_AUTO_DISCOVER=0.
 pub async fn build_accounts(cfg: &Config) -> Result<Vec<Arc<Account>>, String> {
+    if cfg.cloud { return cloud::accounts(); }
     if !cfg.static_token.is_empty() {
         return Ok(vec![Account::new("static", "", Kind::Static, &cfg.static_token)]);
     }
@@ -268,7 +295,11 @@ async fn locate_instance(cfg: &Config) -> Result<Located, String> {
 
 /// Config for an instance: environment + config file + these serve options.
 fn instance_config(opts: &ServeOpts) -> Config {
-    let mut cfg = Config::load();
+    let cloud = backend::is_cloud(opts.local, opts.cloud);
+    if cloud && (!opts.github_tokens.is_empty() || !opts.accounts.is_empty()) {
+        fail("cloud mode cannot use --github-token or --account; pass --local for a local account");
+    }
+    let mut cfg = if cloud { Config::cloud() } else { Config::load() };
     for spec in &opts.github_tokens {
         let parsed = config::parse_tokens(spec);
         let offset = cfg.github_tokens.len();
@@ -297,6 +328,12 @@ fn split_claude_args(args: Vec<String>) -> (ServeOpts, Vec<String>) {
             Some((f, v)) if f.starts_with("--") => (f.to_string(), Some(v.to_string())),
             _ => (a.clone(), None),
         };
+        if matches!(flag.as_str(), "--cloud" | "--local") && inline.is_none() {
+            opts.cloud |= flag == "--cloud";
+            opts.local |= flag == "--local";
+            it.next();
+            continue;
+        }
         if flag == "--" {
             it.next();
             break;
@@ -321,14 +358,15 @@ fn http() -> reqwest::Client {
 }
 
 /// Loopback client: never through an HTTP proxy.
-fn local_http() -> reqwest::Client {
+fn local_http(cfg: &Config, auth: bool) -> reqwest::Client {
     let mut headers = reqwest::header::HeaderMap::new();
-    if let Ok(key) = store::local_key() {
+    if auth {
+        let key = (if cfg.cloud { cloud::local_key() } else { store::local_key() }).unwrap_or_else(|e| fail(e));
         if let Ok(v) = reqwest::header::HeaderValue::from_str(&format!("Bearer {key}")) {
             headers.insert(reqwest::header::AUTHORIZATION, v);
         }
     }
-    reqwest::Client::builder().no_proxy().default_headers(headers).timeout(Duration::from_secs(10)).build().expect("http client")
+    reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).default_headers(headers).timeout(Duration::from_secs(10)).build().expect("http client")
 }
 
 fn base_url(cfg: &Config) -> String {
@@ -336,7 +374,7 @@ fn base_url(cfg: &Config) -> String {
 }
 
 async fn server_json(cfg: &Config, path: &str) -> Option<Value> {
-    let res = local_http().get(format!("{}{path}", base_url(cfg))).send().await.ok()?;
+    let res = local_http(cfg, path != "/health").get(format!("{}{path}", base_url(cfg))).send().await.ok()?;
     res.json().await.ok()
 }
 
@@ -346,7 +384,7 @@ async fn running(cfg: &Config) -> bool {
 
 async fn reload_if_running(cfg: &Config) {
     if running(cfg).await {
-        if local_http().post(format!("{}/reload", base_url(cfg))).send().await.is_ok() {
+        if local_http(&cfg, true).post(format!("{}/reload", base_url(cfg))).send().await.is_ok() {
             eprintln!("running proxy reloaded its accounts");
         }
     }
@@ -527,6 +565,7 @@ fn spawn_background_server(cfg: &Config) -> Result<(), String> {
     let log = std::fs::OpenOptions::new().create(true).append(true).open(store::path("server.log")).map_err(|e| e.to_string())?;
     let mut cmd = std::process::Command::new(exe);
     cmd.args(["serve", "--port", &cfg.port.to_string()]);
+    cmd.arg(if cfg.cloud { "--cloud" } else { "--local" });
     for a in &cfg.account_filter {
         cmd.args(["--account", a]);
     }
@@ -610,7 +649,7 @@ fn token_command() -> String {
 }
 
 fn claude_settings(cfg: &Config, no_proxy: &str) -> Value {
-    json!({ "apiKeyHelper": token_command(), "env": {
+    json!({ "apiKeyHelper": if cfg.cloud { format!("{} --cloud", token_command()) } else { format!("{} --local", token_command()) }, "env": {
         "ANTHROPIC_BASE_URL": base_url(cfg),
         // Empty: an ANTHROPIC_AUTH_TOKEN / API key from the user's own settings would win over
         // apiKeyHelper and be sent to atp instead of the local key.
@@ -638,6 +677,7 @@ async fn instance_on_port(cfg: &Config) -> Option<String> {
 /// Finds or starts the proxy instance for these options; returns its config (with the port).
 async fn ensure_instance(opts: &ServeOpts) -> Config {
     let mut cfg = instance_config(opts);
+    if cfg.cloud { cloud::accounts().unwrap_or_else(|e| fail(e)); }
     let located = locate_instance(&cfg).await.unwrap_or_else(|e| fail(e));
     if let Located::Vacant(p) = located {
         cfg.port = p;
@@ -692,8 +732,9 @@ async fn run_child(program: PathBuf, args: Vec<String>, no_proxy: &str) -> ! {
 }
 
 async fn run_claude(raw: Vec<String>) {
+    let (mut opts, args) = split_claude_args(raw);
+    onboarding::prepare(&mut opts).await.unwrap_or_else(|e| fail(e));
     let program = cli_install::Client::Claude.ensure().unwrap_or_else(|e| fail(e));
-    let (opts, args) = split_claude_args(raw);
     let cfg = ensure_instance(&opts).await;
     let no_proxy = no_proxy_list();
     let settings_path = store::path(&format!("claude-settings-{}.json", cfg.instance));
@@ -714,7 +755,7 @@ fn codex_overrides(cfg: &Config, model: Option<&str>) -> Vec<String> {
         ("model_providers.atp.base_url".into(), q(&format!("{}/v1", base_url(cfg)))),
         ("model_providers.atp.wire_api".into(), q("responses")),
         ("model_providers.atp.auth.command".into(), q(&exe)),
-        ("model_providers.atp.auth.args".into(), "[\"token\", \"--no-start\"]".into()),
+        ("model_providers.atp.auth.args".into(), (if cfg.cloud { r#"["token", "--no-start", "--cloud"]"# } else { r#"["token", "--no-start", "--local"]"# }).into()),
         ("model_providers.atp.auth.timeout_ms".into(), "10000".into()),
         ("model_providers.atp.auth.refresh_interval_ms".into(), "3600000".into()),
     ];
@@ -725,8 +766,9 @@ fn codex_overrides(cfg: &Config, model: Option<&str>) -> Vec<String> {
 }
 
 async fn run_codex(raw: Vec<String>) {
+    let (mut opts, args) = split_claude_args(raw);
+    onboarding::prepare(&mut opts).await.unwrap_or_else(|e| fail(e));
     let program = cli_install::Client::Codex.ensure().unwrap_or_else(|e| fail(e));
-    let (opts, args) = split_claude_args(raw);
     let cfg = ensure_instance(&opts).await;
     let no_proxy = no_proxy_list();
     let user_model = args.iter().any(|a| a == "-m" || a == "--model" || a.starts_with("--model=") || a.starts_with("model="));
@@ -738,10 +780,10 @@ async fn run_codex(raw: Vec<String>) {
 }
 
 /// `atp token`: the local key on stdout (nothing else), starting the default proxy if needed.
-async fn print_token(no_start: bool) {
-    let key = store::local_key().unwrap_or_else(|e| fail(e));
+async fn print_token(no_start: bool, cloud: bool) {
+    let key = (if cloud { cloud::local_key() } else { store::local_key() }).unwrap_or_else(|e| fail(e));
     if !no_start {
-        let cfg = ensure_instance(&ServeOpts::default()).await;
+        let cfg = ensure_instance(&ServeOpts { cloud, local: !cloud, ..Default::default() }).await;
         let _ = cfg;
     }
     println!("{key}");
@@ -797,6 +839,7 @@ fn setup_codex(undo: bool) {
     auth["command"] = value(exe);
     let mut args = Array::new();
     args.push("token");
+    args.push("--local");
     auth["args"] = value(args);
     auth["timeout_ms"] = value(30_000);
     auth["refresh_interval_ms"] = value(3_600_000);
@@ -844,7 +887,11 @@ async fn main() {
         }
         Cmd::Claude { args } => run_claude(args).await,
         Cmd::Codex { args } => run_codex(args).await,
-        Cmd::Token { no_start } => print_token(no_start).await,
+        Cmd::Use { backend } => backend::run(backend).unwrap_or_else(|e| fail(e)),
+        Cmd::Token { no_start, cloud, local } => print_token(no_start, backend::is_cloud(local, cloud)).await,
+        Cmd::Cloud(action) => cloud::run(action).await.unwrap_or_else(|e| fail(e)),
+        Cmd::Doctor => onboarding::doctor().await.unwrap_or_else(|e| fail(e)),
+        Cmd::Usage(opts) => report::run(opts).unwrap_or_else(|e| fail(e)),
         Cmd::Setup { target: SetupTarget::Codex, undo } => setup_codex(undo),
         Cmd::Account(AccountCmd::Add { name, token_stdin, from_gh }) => add_account(name, token_stdin, from_gh).await,
         Cmd::Account(AccountCmd::Import { file, only }) => import_accounts(file, only).await,
@@ -864,7 +911,7 @@ async fn main() {
             match locate_instance(&cfg).await {
                 Ok(Located::Found(p)) => {
                     cfg.port = p;
-                    match local_http().post(format!("{}/shutdown", base_url(&cfg))).send().await {
+                    match local_http(&cfg, true).post(format!("{}/shutdown", base_url(&cfg))).send().await {
                         Ok(_) => println!("stopped atp instance {} on {}", cfg.instance, base_url(&cfg)),
                         Err(e) => fail(format!("could not stop {}: {e}", base_url(&cfg))),
                     }
@@ -872,6 +919,11 @@ async fn main() {
                 _ => println!("atp instance {} is not running", cfg.instance),
             }
         }
-        Cmd::Models { account } => models(account).await,
+        Cmd::Models { account, local, cloud } => {
+            if backend::is_cloud(local, cloud) {
+                if account.is_some() { fail("--account requires --local"); }
+                for model in cloud::models().await.unwrap_or_else(|e| fail(e)) { println!("{model}"); }
+            } else { models(account).await }
+        },
     }
 }

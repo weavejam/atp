@@ -5,6 +5,7 @@ use crate::store;
 
 #[derive(Debug, Clone)]
 pub struct Config {
+    pub cloud: bool,
     pub port: u16,
     pub host: String,
     /// COPILOT_HOST: forces one API base for every account (tests, special endpoints).
@@ -38,13 +39,41 @@ fn var(name: &str) -> Option<String> {
     env::var(name).ok().filter(|v| !v.is_empty())
 }
 
+const DEFAULT_MODELS: [(&str, &str); 3] = [("opus", "gpt-6.3-astra"), ("sonnet", "gpt-6.2-sol"), ("haiku", "gpt-5.4-nano")];
+
 impl Config {
+    /// No local accounts, environment overrides, debug logging or upstream configuration.
+    pub fn cloud() -> Config {
+        Config {
+            cloud: true,
+            port: 4143,
+            port_explicit: false,
+            host: "127.0.0.1".into(),
+            auth_required: true,
+            upstream_override: None,
+            gh_user: String::new(),
+            static_token: String::new(),
+            integration_id: String::new(),
+            models: DEFAULT_MODELS.into_iter().map(|(k, v)| (k.into(), v.into())).collect(),
+            models_overridden: false,
+            extra_instructions: String::new(),
+            max_output_tokens: 128_000,
+            ping_ms: 10_000,
+            retries: 3,
+            usage_log: Some(store::path("usage.jsonl")),
+            debug_log: None,
+            github_tokens: vec![],
+            account_filter: vec![],
+            instance: "cloud".into(),
+        }
+    }
+
     /// Precedence: environment, then ~/.atp/config.json, then defaults.
     pub fn load() -> Config {
         let file = store::load_config_file();
         let fstr = |k: &str| file.get(k).and_then(|v| v.as_str()).map(String::from);
         let fnum = |k: &str| file.get(k).and_then(|v| v.as_u64());
-        let defaults = [("opus", "gpt-6.3-astra"), ("sonnet", "gpt-6.2-sol"), ("haiku", "gpt-5.4-nano")];
+        let defaults = DEFAULT_MODELS;
         let file_models = file.get("models").and_then(|m| m.as_object());
         let models = match var("MODEL_MAP").and_then(|m| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&m).ok()) {
             Some(map) => map.into_iter().filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string()))).collect(),
@@ -65,6 +94,7 @@ impl Config {
         };
         let explicit_port: Option<u16> = var("PORT").or_else(|| var("ATP_PORT")).and_then(|p| p.parse().ok()).or(fnum("port").map(|p| p as u16));
         Config {
+            cloud: false,
             port: explicit_port.unwrap_or(4142),
             port_explicit: explicit_port.is_some(),
             models_overridden: var("MODEL_MAP").is_some(),
@@ -98,6 +128,7 @@ impl Config {
         parts.push(format!("gh:{}", self.gh_user));
         parts.push(format!("static:{}", if self.static_token.is_empty() { String::new() } else { h(&self.static_token) }));
         parts.push(format!("up:{}", self.upstream_override.clone().unwrap_or_default()));
+        if self.cloud { parts.push("mode:cloud".into()); }
         parts.sort();
         self.instance = crate::codec::short_hash(&parts.join("|"), 10);
     }
@@ -124,12 +155,13 @@ impl Config {
     /// Default port: 4142 for the uncustomized instance, else derived from the fingerprint.
     pub fn instance_port(&self) -> u16 {
         if !self.customized() {
-            return 4142;
+            return self.instance_port_default();
         }
-        4200 + (u64::from_str_radix(&self.instance[..6], 16).unwrap_or(0) % 600) as u16
+        (if self.cloud { 4800 } else { 4200 }) + (u64::from_str_radix(&self.instance[..6], 16).unwrap_or(0) % 600) as u16
     }
 
     pub fn upstream_label(&self) -> String {
+        if self.cloud { return "ATP Hub".into(); }
         self.upstream_override.clone().unwrap_or_else(|| "per-account Copilot API".into())
     }
 
@@ -166,6 +198,6 @@ pub fn parse_tokens(spec: &str) -> Vec<(String, String)> {
 impl Config {
     /// The port of the uncustomized (default) instance: the configured port, else 4142.
     pub fn instance_port_default(&self) -> u16 {
-        if self.port_explicit { self.port } else { 4142 }
+        if self.port_explicit { self.port } else if self.cloud { 4143 } else { 4142 }
     }
 }

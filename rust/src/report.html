@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>ATP · 用量账本</title>
+<style>
+:root{color-scheme:light;--bg:#edf2f4;--paper:#fff;--ink:#162e3d;--sub:#536976;--rule:#dce5e9;--bar:#008871;--line:#7055c7;--warn:#905311;--mono:Consolas,'SFMono-Regular',monospace}
+:root.dark{color-scheme:dark;--bg:#0e1821;--paper:#15232e;--ink:#edf6fa;--sub:#a7bbc8;--rule:#314452;--bar:#0ca18a;--line:#9479ec;--warn:#ffd28e}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.55 'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;font-variant-numeric:tabular-nums}
+main{width:min(1160px,94%);margin:30px auto 56px}
+header,.group,.toolbar,.heading,footer{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header,.toolbar,.heading,footer{justify-content:space-between}
+h1,h2,p{margin:0}h1{font-size:24px;letter-spacing:.04em}h2{font-size:17px}
+.logo{display:inline-flex;align-items:center;gap:8px;font:900 23px 'Arial Black',sans-serif;letter-spacing:-1px;padding-right:16px;border-right:1px solid var(--sub);margin-right:5px}
+.logo svg{width:29px;fill:var(--bar)}
+small,.muted,footer,th{color:var(--sub);font-size:13px;font-weight:400}
+#zone{font:13px var(--mono);color:var(--sub)}
+button,input,select{background:var(--paper);color:inherit;border:1px solid var(--rule);border-radius:7px;font:inherit;font-size:13px;min-height:36px;padding:6px 11px;min-width:0}
+button,select{cursor:pointer}button:hover:not(:disabled),select:hover{border-color:var(--sub)}button:disabled{opacity:.45;cursor:default}
+:focus-visible{outline:2px solid var(--line);outline-offset:2px}
+.switch{display:flex;background:var(--paper);border:1px solid var(--rule);padding:3px;border-radius:9px;gap:2px}
+.switch button{min-height:30px;border-color:transparent;background:none;padding:4px 12px}
+button[aria-pressed=true]{background:var(--ink);color:var(--paper)}
+.toolbar{margin:24px 0 16px}#model{width:220px;max-width:100%}
+.sheet{background:var(--paper);border:1px solid var(--rule);border-radius:14px;box-shadow:0 3px 10px #142f4305;overflow:hidden}
+.summary{display:grid;grid-template-columns:1.25fr 1.15fr 1fr 1fr;padding:26px 0;border-bottom:1px dashed var(--rule)}
+.summary div{padding:0 26px;min-width:0;overflow-wrap:anywhere}.summary div+div{border-left:1px solid var(--rule)}
+.summary b{display:block;font:600 clamp(23px,2.5vw,34px)/1.4 'Segoe UI',sans-serif;letter-spacing:-.035em;margin:4px 0}
+.warning{color:var(--warn);margin:12px 0}.warning:empty{display:none}
+.trend{padding:22px 26px 15px}.heading{margin-bottom:18px}
+#plot{position:relative;cursor:crosshair;touch-action:pan-y}
+#graph{display:block;width:100%;height:340px;overflow:visible}
+#graph text{font:12px var(--mono);fill:var(--sub)}#graph .name{font:600 14px 'Segoe UI','Microsoft YaHei',sans-serif;fill:var(--ink)}
+#tip{position:absolute;pointer-events:none;top:48px;width:min(238px,100%);padding:13px 16px;border-radius:9px;background:var(--ink);color:var(--paper);box-shadow:0 6px 24px #0002;font-size:13px;overflow-wrap:anywhere}
+#tip div{display:flex;justify-content:space-between;gap:8px;margin-top:5px}#tip span{text-align:right;font-family:var(--mono)}
+#details{margin-top:18px}#details .heading{margin:18px 24px}.scroll{overflow:auto;max-height:560px}
+table{border-spacing:0;width:100%;white-space:nowrap;text-align:right;font:14px var(--mono)}
+th,td{border-bottom:1px solid var(--rule);padding:13px 16px}th{position:sticky;top:0;background:var(--bg);font-family:'Segoe UI','Microsoft YaHei',sans-serif}
+td:first-child,th:first-child{text-align:left;padding-left:24px;white-space:normal;max-width:280px;overflow-wrap:anywhere;min-width:125px}
+td:last-child,th:last-child{padding-right:24px}tr:hover td{background:var(--bg)}.missing{color:var(--warn)}
+footer{padding:14px 24px}#note{margin:16px 3px}
+@media(max-width:900px){.summary{grid-template-columns:1fr 1fr;row-gap:22px}.summary div:nth-child(3){border:0}.toolbar{justify-content:flex-start}}
+@media(max-width:600px){main{margin:16px auto 32px}h1{font-size:19px}.logo{font-size:18px;gap:4px;padding-right:8px;margin:0}.logo svg{width:22px}header,.group{gap:6px}#zone{font-size:11px}.toolbar{margin:15px 0 12px}.toolbar>*{width:100%}.switch button{flex:1;padding-inline:7px}.dates input{width:calc(50% - 15px);padding-inline:5px}#model{flex:1}.summary{padding:18px 0;row-gap:16px}.summary div{padding:0 12px}.summary b{font-size:20px}.trend{padding:16px 12px 8px}#details .heading{margin:14px 12px}footer{padding:12px}small,.muted,footer{font-size:12px}th,td{padding:12px}td:first-child,th:first-child{padding-left:12px}#theme{padding:4px 7px}}
+@media(forced-colors:active){:root,:root.dark{--bar:CanvasText;--line:CanvasText;--rule:GrayText;--ink:CanvasText;--paper:Canvas;--sub:CanvasText}#graph{forced-color-adjust:none}}
+</style>
+</head>
+<body>
+<main>
+<header>
+ <div class="group"><span class="logo"><svg viewBox="0 0 30 30" aria-hidden="true"><path d="M1 26 10 4h6L7 26zm9 0 9-22h6l-9 22zm9 0 5-12 5 12z"/></svg>ATP</span><h1>用量账本</h1></div>
+ <div class="group"><span id="zone"></span><button id="theme"></button></div>
+</header>
+<div class="toolbar">
+ <div class="switch" id="ranges" aria-label="日期范围"><button data-days="7">近 7 天</button><button data-days="30">近 30 天</button><button data-days="0">全部</button></div>
+ <div class="group dates"><input type="date" id="from" aria-label="起始日期">至<input type="date" id="to" aria-label="结束日期"></div>
+ <label class="group">模型<select id="model"><option value="">全部模型</option></select></label>
+</div>
+<p class="warning" id="skipped"></p>
+<section class="sheet">
+ <div class="summary" aria-live="polite">
+  <div><span id="costLabel">API 折算费用</span><b id="cost"></b><small id="coverage"></small></div>
+  <div>总用量 · Token<b id="total"></b><small id="daily"></small></div>
+  <div>请求次数<b id="requests"></b><small id="errors"></small></div>
+  <div>活跃天数<b id="active"></b><small id="span"></small></div>
+ </div>
+ <div class="trend">
+  <div class="heading"><h2>每日趋势</h2><span class="muted" id="hint">悬停、轻触或用左右键查看当天明细</span></div>
+  <div id="plot" tabindex="0" aria-label="每日用量和费用，左右方向键逐日查看，按 Esc 关闭提示">
+   <svg id="graph" aria-hidden="true"></svg><div id="tip" role="status" hidden></div>
+  </div>
+  <p id="gap" class="warning"></p>
+ </div>
+</section>
+<section class="sheet" id="details">
+ <div class="heading"><h2>用量明细</h2><div class="switch" id="views"><button aria-pressed="true">按日</button><button aria-pressed="false">按模型</button><button aria-pressed="false">日 × 模型</button></div></div>
+ <div class="scroll" tabindex="0" aria-label="用量明细表，可横向滚动"><table><thead><tr id="columns"></tr></thead><tbody id="body"></tbody></table></div>
+ <footer><span id="count"></span><div class="group"><button id="prev">上一页</button><button id="next">下一页</button></div></footer>
+</section>
+<p class="muted" id="note">总用量 = 输入 + 缓存读取 + 缓存写入 + 输出。费用按 API 价格折算为美元，仅供参考，不代表实际扣款。近 7 天和近 30 天以报告末日为准。</p>
+</main>
+<script id="data" type="application/json">__ATP_REPORT_JSON__</script>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const {days,rows,timezone,skipped} = JSON.parse($('data').textContent);
+const fmt = n => n.toLocaleString('zh-CN');
+const money = n => n > 0 && n < .000001 ? '< $0.000001' : '$' + n.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:6});
+const compact = n => n.toLocaleString('en-US',{notation:'compact',maximumSignificantDigits:3});
+const fields = ['requests','errors','input','cached','write','output'];
+const tokens = r => r.input + r.cached + r.write + r.output;
+function blank(key){
+ return {key,requests:0,errors:0,input:0,cached:0,write:0,output:0,cost:0,known:0,unknown:0};
+}
+function add(a,r){
+ for(const key of fields) a[key] += r[key];
+ if(r.cost === null) a.unknown++;
+ else {a.known++; a.cost += r.cost;}
+ return a;
+}
+function amount(a){
+ return !a.unknown ? money(a.cost) : a.known ? '已知 '+money(a.cost) : '未知';
+}
+const models = [...new Set(rows.map(r=>r.model))].sort();
+models.forEach((name,i)=>{
+ const option=document.createElement('option');
+ option.value=String(i); option.textContent=name; $('model').append(option);
+});
+$('zone').textContent=timezone;
+if(skipped) $('skipped').textContent=`注意：整份报告跳过了 ${fmt(skipped)} 条记录，统计可能不完整。`;
+function theme(dark){
+ document.documentElement.classList.toggle('dark',dark);
+ $('theme').textContent=dark?'切换浅色':'切换深色';
+}
+theme(matchMedia('(prefers-color-scheme: dark)').matches);
+$('theme').onclick=()=>theme(!document.documentElement.classList.contains('dark'));
+const start=$('from'),end=$('to'),plot=$('plot'),graph=$('graph'),tip=$('tip');
+let daily=[],byModel=[],entries=[],view=0,page=0,selected=-1;
+for(const input of [start,end]){
+ input.min=days[0]||''; input.max=days.at(-1)||''; input.disabled=!days.length;
+ input.onchange=()=>{
+  if(!input.value) input.value=input===start?input.min:input.max;
+  if(input.value<input.min) input.value=input.min;
+  if(input.value>input.max) input.value=input.max;
+  if(start.value>end.value) (input===start?end:start).value=input.value;
+  refresh();
+ };
+}
+function range(n){
+ start.value=days[Math.max(0,n?days.length-n:0)]||'';
+ end.value=days.at(-1)||''; refresh();
+}
+for(const button of $('ranges').children){
+ button.disabled=!days.length || Number(button.dataset.days)>days.length;
+ button.onclick=()=>range(Number(button.dataset.days));
+}
+$('model').onchange=refresh;
+function refresh(){
+ const dates=days.filter(d=>d>=start.value && d<=end.value);
+ const model=$('model').value;
+ const datesMap=new Map(dates.map(d=>[d,blank(d)])), modelMap=new Map(),sum=blank('');
+ entries=[];
+ for(const r of rows){
+  if(!datesMap.has(r.day) || (model!=='' && r.model!==models[model])) continue;
+  if(!modelMap.has(r.model)) modelMap.set(r.model,blank(r.model));
+  add(sum,r); add(datesMap.get(r.day),r); add(modelMap.get(r.model),r);
+  entries.push(r);
+ }
+ daily=[...datesMap.values()];
+ byModel=[...modelMap.values()].sort((a,b)=>tokens(b)-tokens(a));
+ entries.sort((a,b)=>b.day.localeCompare(a.day)||tokens(b)-tokens(a));
+ const n=daily.length;
+ for(const b of $('ranges').children){
+  const size=Number(b.dataset.days);
+  b.setAttribute('aria-pressed',String(n>0 && end.value===days.at(-1) && (n===days.length?size===0:size===n)));
+ }
+ $('costLabel').textContent=sum.unknown && sum.known?'API 折算费用 · 已知部分':'API 折算费用';
+ $('cost').textContent=entries.length?(sum.known?money(sum.cost):'未知'):'—';
+ $('coverage').textContent=sum.unknown?`${fmt(sum.unknown)} 条费用未知`:'美元 · 非实际账单';
+ $('total').textContent=fmt(tokens(sum));
+ $('daily').textContent=n?'日均 '+fmt(Math.round(tokens(sum)/n)):'—';
+ $('requests').textContent=fmt(sum.requests);
+ $('errors').textContent=`错误 ${fmt(sum.errors)} 次`;
+ $('active').textContent=fmt(daily.filter(r=>r.requests>0 || tokens(r)>0).length);
+ $('span').textContent=`所选范围共 ${fmt(n)} 天`;
+ $('gap').textContent=sum.unknown?'× 表示当天费用不完整，折线在此断开。已知小计不含未知费用。':'';
+ $('hint').textContent=entries.length?'悬停、轻触或用左右键查看当天明细':'暂无记录，请尝试其他日期或模型';
+ plot.hidden=!entries.length;
+ draw(); showTable(0);
+}
+// Share horizontal coordinates, not vertical scales. Missing prices break the path.
+let left,step,cursor;
+const x=i=>left+(i+.5)*step;
+function svg(tag,attrs,text){
+ const el=document.createElementNS('http://www.w3.org/2000/svg',tag);
+ for(const [key,value] of Object.entries(attrs)) el.setAttribute(key,value);
+ if(text!==undefined) el.textContent=text;
+ graph.append(el); return el;
+}
+function draw(){
+ hide(); graph.replaceChildren();
+ if(plot.hidden || !plot.clientWidth) return;
+ const width=plot.clientWidth,n=daily.length;
+ left=width<420?64:82; step=(width-left-20)/n;
+ const tick=v=>v>0&&v<.001?v.toExponential(1):compact(v);
+ for(const isCost of [false,true]){
+  const top=isCost?200:38,base=top+104;
+  const values=daily.map(a=>isCost?(a.unknown?null:a.cost):tokens(a));
+  const max=values.reduce((acc,v)=>Math.max(acc,v||0),0);
+  const unit=10**Math.floor(Math.log10(max||1));
+  const ceiling=unit*([1,2,4,5,8,10].find(k=>k*unit>=max)||10);
+  const y=v=>base-v/ceiling*104;
+  if(isCost) svg('path',{d:`M1 ${top-27}h17`,stroke:'var(--line)','stroke-width':2});
+  else svg('rect',{x:2,y:top-34,width:12,height:12,rx:2,fill:'var(--bar)'});
+  svg('text',{class:'name',x:25,y:top-22},isCost?'API 折算费用 · 美元':'用量 · Token');
+  for(const ratio of max?[0,.5,1]:[0]){
+   const v=ratio*ceiling;
+   if(!isCost && !Number.isInteger(v)) continue;
+   svg('line',{x1:left,x2:width-20,y1:y(v),y2:y(v),stroke:'var(--rule)','stroke-dasharray':ratio?'3 4':'none'});
+   svg('text',{x:left-9,y:y(v)+4,'text-anchor':'end'},tick(v));
+  }
+  let path='',connected=false;
+  values.forEach((v,i)=>{
+   const cx=x(i);
+   if(v===null){
+    connected=false;
+    // Keep missing-price marks outside the value scale, even on dense timelines.
+    if(step>=10 || values[i-1]!==null) svg('text',{x:cx,y:top-5,'text-anchor':'middle'},'×');
+    return;
+   }
+   const cy=y(v);
+   if(!isCost && step>=5){
+    const w=Math.min(32,step-2,step*.68),r=Math.min(4,w/2,(base-cy)/2);
+    if(v) svg('path',{d:`M${cx-w/2} ${base}V${cy+r}q0 ${-r} ${r} ${-r}h${w-2*r}q${r} 0 ${r} ${r}V${base}Z`,fill:'var(--bar)'});
+   }else{
+    path+=(connected?'L':'M')+cx+' '+cy; connected=true;
+    if(step>=18 || (values[i-1]==null && values[i+1]==null)) svg('circle',{cx,cy,r:4,fill:'var(--line)',stroke:'var(--paper)','stroke-width':2});
+   }
+  });
+  if(path) svg('path',{d:path,stroke:isCost?'var(--line)':'var(--bar)',fill:'none','stroke-width':2,'stroke-linejoin':'round'});
+ }
+ const intervals=Math.max(1,Math.floor((n-1)*step/64));
+ for(let j=0;j<=(n===1?0:intervals);j++){
+  const i=Math.round((n-1)*j/intervals);
+  svg('text',{x:x(i),y:330,'text-anchor':'middle'},daily[i].key.slice(5).replace('-','/'));
+ }
+ cursor=svg('line',{y1:28,y2:310,stroke:'var(--sub)','stroke-dasharray':'4 3',visibility:'hidden'});
+}
+function hide(){
+ tip.hidden=true; selected=-1; cursor?.setAttribute('visibility','hidden');
+}
+function inspect(i){
+ if(plot.hidden || !cursor) return;
+ selected=Math.max(0,Math.min(i,daily.length-1));
+ const a=daily[selected],cx=x(selected);
+ cursor.setAttribute('x1',cx);cursor.setAttribute('x2',cx);cursor.setAttribute('visibility','visible');
+ tip.textContent=a.key;
+ for(const [label,value] of [['用量',fmt(tokens(a))],['输入',fmt(a.input)],['缓存读取',fmt(a.cached)],['缓存写入',fmt(a.write)],['输出',fmt(a.output)],['请求 / 错误',fmt(a.requests)+' / '+fmt(a.errors)],['折算费用',amount(a)]]){
+  const line=document.createElement('div'),num=document.createElement('span');
+  line.textContent=label; num.textContent=value; line.append(num);tip.append(line);
+ }
+ tip.hidden=false;
+ tip.style.left=Math.max(0,Math.min(plot.clientWidth-tip.offsetWidth,cx>plot.clientWidth/2?cx-tip.offsetWidth-12:cx+12))+'px';
+}
+plot.onpointerdown=plot.onpointermove=e=>inspect(Math.floor((e.clientX-plot.getBoundingClientRect().left-left)/step));
+plot.onpointerleave=e=>{if(e.pointerType!=='touch') hide()};
+plot.onblur=hide;
+plot.onkeydown=e=>{
+ if(e.key==='Escape') hide();
+ if(e.key==='ArrowLeft'||e.key==='ArrowRight'){
+  e.preventDefault(); const delta=e.key==='ArrowLeft'?-1:1;
+  inspect(selected<0?(delta<0?daily.length-1:0):selected+delta);
+ }
+};
+new ResizeObserver(draw).observe(plot);
+function showTable(index){
+ page=index;
+ const data=[daily,byModel,entries][view],first=page*50,last=Math.min(first+50,data.length);
+ const headers=[['日期'],['模型'],['日期','模型']][view];
+ const head=$('columns'),body=$('body'); head.replaceChildren();body.replaceChildren();
+ for(const label of [...headers,'请求','错误','输入','缓存读取','缓存写入','输出','总用量','折算费用 (USD)']){
+  const th=document.createElement('th');th.textContent=label;head.append(th);
+ }
+ for(let i=first;i<last;i++){
+  const r=view===0?daily[data.length-1-i]:data[i];
+  const a=view===2?add(blank(''),r):r;
+  const tr=body.insertRow();
+  for(const value of [...(view===2?[r.day,r.model]:[r.key]),...fields.map(f=>fmt(r[f])),fmt(tokens(r)),amount(a)]) tr.insertCell().textContent=value;
+  if(a.unknown) tr.lastElementChild.className='missing';
+ }
+ if(!data.length){const cell=body.insertRow().insertCell();cell.colSpan=head.children.length;cell.textContent='暂无记录'}
+ $('count').textContent=data.length?`${first+1}–${last} / 共 ${fmt(data.length)} 条`:'共 0 条';
+ $('prev').disabled=!first;$('next').disabled=last===data.length;
+ body.closest('.scroll').scrollTop=0;
+}
+Array.from($('views').children).forEach((button,i)=>button.onclick=()=>{
+ view=i;
+ for(const b of $('views').children) b.setAttribute('aria-pressed',String(b===button));
+ showTable(0);
+});
+$('prev').onclick=()=>showTable(page-1);
+$('next').onclick=()=>showTable(page+1);
+range(0);
+</script>
+</body>
+</html>

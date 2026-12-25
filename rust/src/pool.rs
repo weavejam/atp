@@ -31,6 +31,8 @@ pub enum Kind {
     GhCli(String),
     /// A stored GitHub OAuth token, exchanged for a Copilot token.
     Stored,
+    /// Opaque login generation, never a bearer.
+    Cloud(String),
 }
 
 #[derive(Clone)]
@@ -125,6 +127,9 @@ impl Account {
     /// Credentials for the upstream API, refreshed when due (or when `force`). Bounded in time,
     /// so a stalled GitHub call cannot hold the credential lock indefinitely.
     pub async fn credentials(&self, cfg: &Config, http: &reqwest::Client, force: bool) -> Result<Cred, String> {
+        if cfg.cloud != matches!(self.kind, Kind::Cloud(_)) {
+            return Err("account and proxy modes do not match".into());
+        }
         let mut slot = self.cred.lock().await;
         if let Some(c) = slot.as_ref() {
             if !force && Instant::now() < c.refresh_at {
@@ -133,6 +138,10 @@ impl Account {
         }
         let default_base = cfg.upstream_override.clone().unwrap_or_else(|| DEFAULT_COPILOT_API.into());
         let cred = match &self.kind {
+            Kind::Cloud(generation) => {
+                let (base, bearer) = crate::cloud::credentials(generation).await?;
+                return Ok(Cred { bearer, base, editor_headers: false, refresh_at: Instant::now() });
+            }
             Kind::Static => Cred { bearer: self.github_token.clone(), base: default_base, editor_headers: false, refresh_at: Instant::now() + Duration::from_secs(86_400 * 365) },
             Kind::GhCli(user) => {
                 let mut cmd = tokio::process::Command::new("gh");
@@ -200,7 +209,10 @@ impl Account {
 
     async fn fetch_models(&self, cfg: &Config, http: &reqwest::Client) -> Result<HashSet<String>, String> {
         let cred = self.credentials(cfg, http, false).await?;
-        let mut rb = http.get(format!("{}/models", cred.base)).bearer_auth(&cred.bearer).header("copilot-integration-id", &cfg.integration_id);
+        let mut rb = http.get(format!("{}/models", cred.base)).bearer_auth(&cred.bearer);
+        if !cfg.cloud {
+            rb = rb.header("copilot-integration-id", &cfg.integration_id);
+        }
         if cred.editor_headers {
             rb = rb.header("editor-version", github::EDITOR_VERSION).header("editor-plugin-version", github::PLUGIN_VERSION);
         }
@@ -293,7 +305,7 @@ impl Account {
             .collect();
         json!({
             "name": self.name, "login": self.login(),
-            "kind": match &self.kind { Kind::Static => "static", Kind::GhCli(_) => "gh-cli", Kind::Stored => "stored" },
+            "kind": match &self.kind { Kind::Static => "static", Kind::GhCli(_) => "gh-cli", Kind::Stored => "stored", Kind::Cloud(_) => "cloud" },
             "healthy": cooldown.is_none(), "cooldownSecs": cooldown, "inFlight": h.in_flight,
             "requests": h.requests, "failures": h.failures, "lastError": h.last_error,
             "modelsKnown": h.models.as_ref().map(HashSet::len), "serves": serves,
