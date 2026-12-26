@@ -16,7 +16,30 @@ atp codex
 
 > **本地代理不是本地推理。** 提示词、代码片段和工具结果等请求内容会发给 GitHub Copilot。ATP 是独立项目，不是 GitHub 官方支持的客户端。请遵守账号条款与组织的数据使用政策。
 
-## 安装
+## 一键安装、登录和激活
+
+在自己的终端里复制对应命令，无需管理员权限或 GitHub CLI。脚本会下载最新稳定版，校验 SHA-256 后安装。也可以先查看 [Windows 脚本](install.ps1) 或 [macOS/Linux 脚本](install.sh)。
+
+**Windows x64 · PowerShell 5.1+**
+
+```powershell
+& ([scriptblock]::Create([IO.StreamReader]::new((iwr -UseBasicParsing 'https://github.com/weavejam/atp/releases/latest/download/install.ps1').RawContentStream).ReadToEnd())) -Login
+```
+
+**macOS（Apple 芯片或 Intel）和 Linux x86_64**
+
+```sh
+curl -fsSL 'https://github.com/weavejam/atp/releases/latest/download/install.sh' | sh -s -- --login
+```
+
+1. 有邀请码时，在浏览器登录页填写，选择 Google、Apple 或 Microsoft 登录，核对账号后确认兑换。
+2. 在设备授权页输入自己终端上显示的**设备码**。它不是邀请码。
+3. 若已在网页兑换，终端询问是否还要激活时直接回车。若没有，输入 `y`，在隐藏输入框粘贴短码或同一 Hub 的邀请链接，输入 `yes` 确认。不要把邀请放进命令。
+4. 有模型时可按提示选择是否将 Cloud 设为默认。暂无模型时保留原设置，联系管理员检查授权及上游资源。
+
+去掉 `-Login` 或 `--login` 仅安装。自建后端追加 `-Server https://hub.example` 或 `--server https://hub.example`。不会自动退出另一个 Hub。macOS/Linux 若找不到命令，执行 `export PATH="$HOME/.local/bin:$PATH"`。Linux 登录需要已解锁的 Secret Service 钥匙串；v0.5.0 的二进制可在 Ubuntu 24.04 运行，不兼容 Ubuntu 22.04 的 glibc。
+
+## 手动安装
 
 从 [Releases](https://github.com/weavejam/atp/releases/latest) 下载对应系统的文件。安装包和便携版选一种即可，下载后可用 `SHA256SUMS` 核对文件。
 
@@ -26,7 +49,7 @@ atp codex
 | Windows x64 | 双击 MSI 安装，重新打开终端；也可以解压 ZIP 后自行添加到 PATH。 |
 | Linux x86_64 | Debian / Ubuntu 可用 `sudo apt install ./下载的文件名.deb`，其他发行版可解压 `tar.gz`。 |
 
-如果你使用 GitHub CLI，也可以选择[用户级安装脚本](README.md#install)。安装后运行 `atp --version` 验证。
+安装后运行 `atp --version` 验证。建议只选择一种安装方式，避免 PATH 中的不同版本互相覆盖。
 
 ## 一键更新
 

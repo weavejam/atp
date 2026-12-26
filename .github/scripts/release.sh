@@ -50,8 +50,9 @@ finalize)
 		curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" -o "$work/$name" "$api/releases/assets/$aid"
 		printf '%s  %s\n' "${digest#sha256:}" "$work/$name" | sha256sum -c -
 	done <"$work/assets"
-	(cd "$work" && sha256sum atp-* >SHA256SUMS)
-	bash "$0" upload "$id" "$work/SHA256SUMS"
+	cp install.sh install.ps1 "$work/"
+	(cd "$work" && sha256sum atp-* install.sh install.ps1 >SHA256SUMS)
+	bash "$0" upload "$id" "$work/install.sh" "$work/install.ps1" "$work/SHA256SUMS"
 	# Keep the macOS line from the current notes unless the macOS job reports a new state.
 	if [[ -z $mac ]]; then
 		mac=$(curl -fsS "${auth[@]}" "$api/releases/$id" | j "next((l for l in (d.get('body') or '').splitlines() if l.startswith('macOS build:')), '')")
@@ -60,31 +61,17 @@ finalize)
 	if [[ -z $mac ]]; then
 		mac="pending (runs when the self-hosted mac runner is online; this release is updated then)"
 	fi
-	files=$(cd "$work" && ls -1 atp-* SHA256SUMS | sed 's/^/- /')
-	cat >"$work/notes.md" <<EOF
+	files=$(cd "$work" && ls -1 atp-* install.sh install.ps1 SHA256SUMS | sed 's/^/- /')
+	bash "$(dirname "$0")/install-notes.sh" "$tag" >"$work/notes.md"
+	cat >>"$work/notes.md" <<EOF
+
 ## ATP $v
 
 See the [release notes](https://github.com/$GITHUB_REPOSITORY/blob/$tag/CHANGELOG.md), [中文指南](https://github.com/$GITHUB_REPOSITORY/blob/$tag/README.zh-CN.md) and [Hub setup](https://github.com/$GITHUB_REPOSITORY/blob/$tag/docs/cloud.md).
 
 Upgrade an existing installation with \`atp update\` (0.3.1+). Run \`atp doctor\` to inspect local setup, \`atp login\` to sign into a Hub or \`atp usage --html\` for an offline usage report. Hub login does not automatically grant model access.
 
-## Install
-
-**macOS / Linux**
-\`\`\`sh
-gh api -H "Accept: application/vnd.github.raw" repos/$GITHUB_REPOSITORY/contents/install.sh | sh
-\`\`\`
-
-**Windows (PowerShell)**
-\`\`\`powershell
-gh api -H "Accept: application/vnd.github.raw" repos/$GITHUB_REPOSITORY/contents/install.ps1 | Out-String | iex
-\`\`\`
-
-The installers download this release with \`gh\` (works while the repository is private) and put \`atp\` in
-\`~/.local/bin\` (macOS/Linux) or \`%LOCALAPPDATA%\\atp\\bin\` (Windows, added to your PATH). \`ATP_VERSION=$v\` pins this version.
-Then: \`atp claude\`, \`atp codex\`, or \`atp setup codex\` for the ChatGPT/Codex desktop app.
-
-**Packages** (system-wide, need admin rights; use either these or the installers above, not both)
+## Packages (system-wide, need admin rights; use either these or the installers above, not both)
 - macOS: open \`atp-$v-universal-apple-darwin.pkg\` to install \`/usr/local/bin/atp\`.
 - Windows: \`atp-$v-x86_64-pc-windows-msvc.msi\` installs to \`C:\\Program Files\\atp\` and adds it to the system PATH; newer versions replace older ones; uninstall in Settings → Apps. Not code-signed yet, so SmartScreen may warn.
 - Debian/Ubuntu: \`gh release download $tag --repo $GITHUB_REPOSITORY --pattern '*.deb' && sudo apt install ./atp-$v-amd64.deb\` installs \`/usr/bin/atp\`.

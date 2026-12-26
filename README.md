@@ -88,21 +88,25 @@ or `npm install -g @openai/codex` and continues with your original arguments aft
 Only `y` or `yes` confirms. Enter cancels. This requires Node.js with npm; you can also install
 the CLI yourself. In CI or with redirected stdin or stderr, ATP prints the manual command instead.
 
-Releases ship for macOS (universal binary; check release notes for signing status),
-Windows x64 and Linux x86_64. The installers use `gh`, which also works while
-this repository is private:
+### One command: install, sign in and activate
 
-```sh
-# macOS / Linux  ->  ~/.local/bin/atp
-gh api -H "Accept: application/vnd.github.raw" repos/weavejam/atp/contents/install.sh | sh
-```
+Run the command for your OS in a private terminal. Inspect [install.ps1](install.ps1) or [install.sh](install.sh) before running. These user-level scripts need neither administrator rights nor GitHub CLI. They verify the stable release archive against `SHA256SUMS` before replacing ATP.
+
+**Windows x64 · PowerShell 5.1+**
 
 ```powershell
-# Windows  ->  %LOCALAPPDATA%\atp\bin\atp.exe (added to your user PATH)
-gh api -H "Accept: application/vnd.github.raw" repos/weavejam/atp/contents/install.ps1 | Out-String | iex
+& ([scriptblock]::Create([IO.StreamReader]::new((iwr -UseBasicParsing 'https://github.com/weavejam/atp/releases/latest/download/install.ps1').RawContentStream).ReadToEnd())) -Login
 ```
 
-`ATP_VERSION=0.3.0` pins a version. From source: `cargo build --release --manifest-path rust/Cargo.toml`.
+**macOS (Apple Silicon / Intel) and Linux x86_64**
+
+```sh
+curl -fsSL 'https://github.com/weavejam/atp/releases/latest/download/install.sh' | sh -s -- --login
+```
+
+Use the optional invite field in the browser or type `y` at the terminal activation prompt after device approval. The hidden `atp activate` prompt accepts a short code or a same-Hub link. Type `yes` to redeem. Never include invitations in commands. The device code is separate. Cloud routing is opt-in and requires available models. [Invitation guide](docs/invite.md).
+
+Omit `-Login` / `--login` for install only. For a trusted self-hosted Hub add `-Server https://hub.example` or `--server https://hub.example`. Use `-NoBrowser` / `--no-browser` for manual browser navigation. `ATP_VERSION=0.5.0` pins the downloaded version. Windows uses `%LOCALAPPDATA%\atp\bin`; on macOS/Linux add `~/.local/bin` to PATH if needed (`export PATH="$HOME/.local/bin:$PATH"`). Linux needs an unlocked Secret Service keyring and compatible glibc (v0.5.0 runs on Ubuntu 24.04, not 22.04). From source: `cargo build --release --manifest-path rust/Cargo.toml`.
 
 Or system-wide packages from the [release](https://github.com/weavejam/atp/releases) (admin rights; use
 either these or the installers above, not both):

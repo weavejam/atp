@@ -20,6 +20,11 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+      - name: Installer login flow (isolated test packages)
+        run: |
+          bash -n .github/scripts/release.sh
+          bash .github/scripts/install-notes.sh v0.5.0 > /dev/null
+          sh test/install-smoke.sh
       - name: Rust toolchain
         run: |
           if ! command -v cargo >/dev/null && [ ! -x "$HOME/.cargo/bin/cargo" ]; then
