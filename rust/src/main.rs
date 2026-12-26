@@ -67,6 +67,11 @@ enum Cmd {
     Use { #[arg(value_enum)] backend: Option<backend::Backend> },
     #[command(flatten)]
     Cloud(cloud::Action),
+    /// Redeem an invitation in a private terminal (ordinary Hub login)
+    Activate,
+    /// Manage invitations with separate device authorization
+    #[command(subcommand)]
+    Invite(cloud::invite::Action),
     /// Check installed tools, local configuration, Hub session and proxy without running a model
     Doctor,
     /// Daily tokens and estimated API cost. Use --html to open an offline report
@@ -866,8 +871,16 @@ fn setup_codex(undo: bool) {
 // Two workers are plenty for a local proxy (default would be one per CPU core).
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
-    let cli = Cli::parse();
+    // Clap normally quotes unexpected arguments, which could repeat a pasted secret.
+    let cli = Cli::try_parse().unwrap_or_else(|err| {
+        if err.use_stderr() && std::env::args_os().nth(1).is_some_and(|a| a == "activate") {
+            fail("atp activate accepts no arguments; enter the invitation at the hidden prompt");
+        }
+        err.exit()
+    });
     match cli.cmd {
+        Cmd::Activate => cloud::invite::activate().await.unwrap_or_else(|e| fail(e)),
+        Cmd::Invite(action) => cloud::invite::run(action).await.unwrap_or_else(|e| fail(e)),
         Cmd::Update { check } => update::run(check).await.unwrap_or_else(|e| fail(e)),
         Cmd::Skill { topic, action } => {
             let result = match action {

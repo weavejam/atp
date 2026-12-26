@@ -56,6 +56,10 @@ atp update            # install the latest stable release
 
 ATP checks the GitHub release asset's SHA-256 digest before installation. Standard system paths use MSI, PKG or DEB and may require administrator approval. Portable installations replace the executable in place. Restart existing proxy instances when convenient. Upgrading from 0.3.0? Use the [installer](#install) once first.
 
+## Hub invitations
+
+After `atp login`, check `atp whoami`, then run `atp activate` without arguments in a private terminal. Paste the code or same-Hub link at the hidden prompt and confirm with `yes`. Never send invitations to an agent. Managers need a **separate** `atp invite login` before `atp invite create --name pilot`, `atp invite list` or `atp invite revoke ID`. Creation shows each invitation only once. Finish with `atp invite logout`. See [invitation options and permissions](docs/invite.md) or `atp skill invite`.
+
 ## Agent guides
 
 `atp skill` prints a short offline index. Load only the relevant page with

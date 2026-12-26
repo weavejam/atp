@@ -47,12 +47,15 @@ atp update           # 校验 SHA-256 并安装新版
 atp doctor                  # 检查环境，不调用模型
 atp login                   # 默认登录 https://atp.weavejam.com
 atp login --server URL      # 自建 Hub（代替上一步）
-atp whoami --cloud          # 检查已获授权的模型
+atp whoami --cloud          # 核对账号和已获授权的模型
+atp activate                # 有邀请时，在隐藏提示中粘贴短码或同源链接，输入 yes 确认
 atp use cloud               # 设置默认来源
 atp claude --local          # 仅本次使用本地模式
 atp use local               # 切回本地，登录状态不变
 atp use                     # 查看当前默认值
 ```
+
+邀请只在私人终端中处理，不作为命令行参数，也不要发给 Agent。管理员先单独运行 `atp invite login`，再用 `atp invite create --name pilot` 创建（仅展示一次）、`atp invite list` 查看状态、`atp invite revoke ID` 撤销待用邀请，最后 `atp invite logout`。详见[邀请与权限](docs/invite.md)或 `atp skill invite`。
 
 `atp login --local` 启动 GitHub 官方 Copilot CLI 的登录流程。官方客户端登录成功不代表 ATP 自动获得权限；本地模式仍需单独配置已授权的访问方式。`atp whoami --local` 检查 ATP 已配置账号，`atp logout --local --account NAME` 在确认后移除指定的 ATP 本地记录，不会退出其他客户端。详见[登录与来源](docs/cloud.md)和[用量报告](docs/usage.md)。
 

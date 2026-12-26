@@ -9,6 +9,28 @@ use tokio::time::{sleep, timeout_at, Instant};
 
 use crate::pool::{Account, Kind};
 
+#[path = "invite.rs"]
+pub mod invite;
+
+const MANAGE: &str = "invites:manage";
+const INVITE_LOGIN: &str = "ATP Hub: run atp invite login for separate invitation authorization";
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+enum Scope {
+    #[default]
+    Ordinary,
+    Invitations,
+}
+
+impl Scope {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Ordinary => "session-v1",
+            Self::Invitations => "invitations-v1",
+        }
+    }
+}
+
 const CLIENT: &str = "atp-cli";
 const GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 const STORE_ERROR: &str =
@@ -54,6 +76,8 @@ pub enum Action {
 
 #[derive(Serialize, Deserialize)]
 struct Session {
+    #[serde(default)] // pre-invitation sessions are always ordinary
+    scope: Scope,
     origin: String,
     token: String,
     expires: u64,
@@ -73,6 +97,7 @@ struct Device {
 struct Token {
     access_token: String,
     token_type: String,
+    scope: Option<String>,
     expires_in: u64,
 }
 
@@ -166,11 +191,19 @@ pub fn local_key() -> Result<String, String> {
 }
 
 fn saved() -> Result<Option<Session>, String> {
-    match entry("session-v1")?.get_password() {
+    saved_for(Scope::Ordinary)
+}
+
+fn saved_for(scope: Scope) -> Result<Option<Session>, String> {
+    match entry(scope.key())?.get_password() {
         Ok(raw) => {
             let s: Session =
                 serde_json::from_str(&raw).map_err(|_| "invalid saved ATP Hub session")?;
-            if origin(&s.origin)? != s.origin || s.token.is_empty() || s.generation.is_empty() {
+            if s.scope != scope
+                || origin(&s.origin)? != s.origin
+                || s.token.is_empty()
+                || s.generation.is_empty()
+            {
                 return Err("invalid saved ATP Hub session".into());
             }
             Ok(Some(s))
@@ -237,7 +270,7 @@ async fn revoke(http: &Client, s: &Session) -> Result<(), String> {
     Ok(())
 }
 
-async fn poll(http: &Client, server: &str, d: &Device) -> Result<Session, String> {
+async fn poll(http: &Client, server: &str, d: &Device, scope: Scope) -> Result<Session, String> {
     let mut delay = d.interval.unwrap_or(5).max(1);
     loop {
         sleep(Duration::from_secs(delay.min(d.expires_in))).await;
@@ -276,7 +309,8 @@ async fn poll(http: &Client, server: &str, d: &Device) -> Result<Session, String
             }
         }
         let token: Token = checked(r)?.json().await.map_err(|_| INVALID)?;
-        if !token.token_type.eq_ignore_ascii_case("bearer")
+        if token.scope.as_deref() != (scope == Scope::Invitations).then_some(MANAGE)
+            || !token.token_type.eq_ignore_ascii_case("bearer")
             || token.expires_in == 0
             || token.access_token.is_empty()
             || !token.access_token.bytes().all(|b| b.is_ascii_graphic())
@@ -284,6 +318,7 @@ async fn poll(http: &Client, server: &str, d: &Device) -> Result<Session, String
             return Err(INVALID.into());
         }
         return Ok(Session {
+            scope,
             origin: server.into(),
             token: token.access_token,
             expires: now()?.checked_add(token.expires_in).ok_or(INVALID)?,
@@ -293,15 +328,32 @@ async fn poll(http: &Client, server: &str, d: &Device) -> Result<Session, String
 }
 
 async fn login(http: &Client, server: &str, no_browser: bool) -> Result<(), String> {
-    let server = origin(server)?;
-    if saved()?.is_some_and(|s| s.expires > now().unwrap_or(0)) {
-        return Err("already signed in; stop --cloud instances and run atp logout first".into());
+    login_for(http, server, no_browser, Scope::Ordinary).await
+}
+
+fn device_request(http: &Client, server: &str, scope: Scope) -> RequestBuilder {
+    let mut form = vec![("client_id", CLIENT)];
+    if scope == Scope::Invitations {
+        form.push(("scope", MANAGE));
     }
-    let r = send(
-        http.post(format!("{server}/oauth/device/code"))
-            .form(&[("client_id", CLIENT)]),
-    )
-    .await?;
+    http.post(format!("{server}/oauth/device/code")).form(&form)
+}
+
+async fn login_for(
+    http: &Client,
+    server: &str,
+    no_browser: bool,
+    scope: Scope,
+) -> Result<(), String> {
+    let server = origin(server)?;
+    if saved_for(scope)?.is_some_and(|s| s.expires > now().unwrap_or(0)) {
+        return Err(match scope {
+            Scope::Ordinary => "already signed in; stop --cloud instances and run atp logout first",
+            Scope::Invitations => "already authorized; run atp invite logout first",
+        }
+        .into());
+    }
+    let r = send(device_request(http, &server, scope)).await?;
     let d: Device = checked(r)?.json().await.map_err(|_| INVALID)?;
     if d.device_code.is_empty()
         || d.user_code.is_empty()
@@ -313,22 +365,49 @@ async fn login(http: &Client, server: &str, no_browser: bool) -> Result<(), Stri
     }
     let deadline = Instant::now() + Duration::from_secs(d.expires_in);
     let url = verification(&server, &d.verification_uri)?;
+    if scope == Scope::Invitations {
+        if d.verification_uri != format!("{server}/device") {
+            return Err(INVALID.into());
+        }
+        eprintln!("Authorize invitation management only ({MANAGE}) on {server}.");
+    }
     eprintln!("Open {url} and type this code manually: {}", d.user_code);
     if !no_browser && webbrowser::open(url.as_str()).is_err() {
         eprintln!("Could not open the browser; open the address above manually.");
     }
-    let session = timeout_at(deadline, poll(http, &server, &d))
+    let session = timeout_at(deadline, poll(http, &server, &d, scope))
         .await
         .map_err(|_| EXPIRED)??;
     let raw = serde_json::to_string(&session).map_err(|_| STORE_ERROR)?;
-    if entry("session-v1")
+    if entry(scope.key())
         .and_then(|e| e.set_password(&raw).map_err(|_| STORE_ERROR.into()))
         .is_err()
     {
         let _ = revoke(http, &session).await;
         return Err(STORE_ERROR.into());
     }
-    println!("Signed in to {server}. Run atp use cloud to set the default, or pass --cloud once.");
+    match scope {
+        Scope::Ordinary => println!(
+            "Signed in to {server}. Run atp use cloud to set the default, or pass --cloud once."
+        ),
+        Scope::Invitations => println!("Authorized invitation management on {server}."),
+    }
+    Ok(())
+}
+
+async fn logout(http: &Client, scope: Scope) -> Result<(), String> {
+    if let Some(s) = saved_for(scope)? {
+        entry(scope.key())?
+            .delete_credential()
+            .map_err(|_| STORE_ERROR)?;
+        revoke(http, &s)
+            .await
+            .map_err(|_| "signed out locally; remote revocation not confirmed")?;
+    }
+    match scope {
+        Scope::Ordinary => println!("Signed out of ATP Hub."),
+        Scope::Invitations => println!("Signed out of invitation management."),
+    }
     Ok(())
 }
 
@@ -370,18 +449,7 @@ pub async fn run(action: Action) -> Result<(), String> {
             ..
         } => crate::onboarding::local_logout(account).await,
         Action::Whoami { local: true, .. } => crate::onboarding::local_identity(),
-        Action::Logout { .. } => {
-            if let Some(s) = saved()? {
-                entry("session-v1")?
-                    .delete_credential()
-                    .map_err(|_| STORE_ERROR)?;
-                revoke(&http, &s)
-                    .await
-                    .map_err(|_| "signed out locally; remote revocation not confirmed")?;
-            }
-            println!("Signed out of ATP Hub.");
-            Ok(())
-        }
+        Action::Logout { .. } => logout(&http, Scope::Ordinary).await,
         Action::Whoami { .. } => {
             let s = active()?;
             let r = send(
